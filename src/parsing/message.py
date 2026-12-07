@@ -19,6 +19,9 @@ from typing import Union, Optional
 from collections.abc import Sequence
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 import random
 from datetime import datetime, timedelta, timezone
 from telethon.tl import types, functions
@@ -35,6 +38,77 @@ from .medium import Media, TypeMessage, TypeMessageMedia, VIDEO, ANIMATION, MEDI
 from .splitter import html_to_telegram_split
 
 logger = log.getLogger('RSStT.message')
+
+
+@dataclass
+class PartialDelivery:
+    user_id: int
+    remaining: list[Message]
+    reply_to: types.Message
+
+
+_server_error_policy: ContextVar[Optional[dict]] = ContextVar('rsstt_server_error_policy', default=None)
+
+
+@contextmanager
+def server_error_retry_policy(*,
+                              backoff: Optional[tuple[float, ...]] = None,
+                              report_exhausted: bool = True,
+                              capture_partial: Optional[dict] = None):
+    token = _server_error_policy.set({
+        'backoff': backoff,
+        'report_exhausted': report_exhausted,
+        'capture_partial': capture_partial,
+    })
+    try:
+        yield
+    finally:
+        _server_error_policy.reset(token)
+
+
+async def _dispatch_messages(user_id: int,
+                             messages: Sequence[Message],
+                             reply_to: Optional[types.Message] = None,
+                             sending_lock: Optional[asyncio.Lock] = None) -> bool:
+    sent_msgs: list[types.Message] = []
+    all_sent = True
+    last_reply = reply_to
+    lock = sending_lock if sending_lock is not None else MessageDispatcher.user_sending_lock[user_id]
+    try:
+        async with lock:
+            for index, message in enumerate(messages):
+                try:
+                    msg = await message.send(reply_to=last_reply)
+                except ServerError:
+                    policy = _server_error_policy.get()
+                    if last_reply is not None and policy is not None and policy.get('capture_partial') is not None:
+                        policy['capture_partial']['partial'] = PartialDelivery(
+                            user_id=user_id,
+                            remaining=list(messages[index:]),
+                            reply_to=last_reply,
+                        )
+                    raise
+                if msg:
+                    if isinstance(msg, list):
+                        sent_msgs.extend(msg)
+                        last_reply = msg[-1]
+                    else:
+                        sent_msgs.append(msg)
+                        last_reply = msg
+                else:
+                    all_sent = False
+    except MediaSendFailErrors as e:
+        if sent_msgs:
+            await asyncio.gather(
+                *(env.bot.delete_messages(user_id, msg, revoke=True) for msg in sent_msgs),
+                return_exceptions=True
+            )
+        raise e
+    return bool(sent_msgs) and all_sent
+
+
+async def send_remaining_messages(partial: PartialDelivery) -> bool:
+    return await _dispatch_messages(partial.user_id, partial.remaining, reply_to=partial.reply_to)
 
 
 class MessageDispatcher:
@@ -98,30 +172,17 @@ class MessageDispatcher:
     async def send_messages(self):
         if not self.messages:
             await self.generate_messages()
-        sent_msgs: list[types.Message] = []
-        all_sent = True
-        try:
-            async with self.user_sending_lock[self.user_id]:
-                for message in self.messages:
-                    msg = await message.send(reply_to=sent_msgs[-1] if sent_msgs else None)
-                    if msg:
-                        sent_msgs.extend(msg) if isinstance(msg, list) else sent_msgs.append(msg)
-                    else:
-                        all_sent = False
-        except MediaSendFailErrors as e:
-            if sent_msgs:
-                await asyncio.gather(
-                    *(env.bot.delete_messages(self.user_id, msg, revoke=True) for msg in sent_msgs),
-                    return_exceptions=True
-                )
-            raise e
-        return bool(sent_msgs) and all_sent
+        return await _dispatch_messages(
+            self.user_id,
+            self.messages,
+            sending_lock=self.user_sending_lock[self.user_id],
+        )
 
 
 class Message:
     no_retry = False
     max_tries = 2 * 2  # telethon internally tries twice
-    server_error_backoff: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
+    server_error_backoff: tuple[float, ...] = (5.0, 15.0)
     server_error_jitter: float = 0.15
     __overall_concurrency = 30
     __overall_semaphore = asyncio.BoundedSemaphore(__overall_concurrency)
@@ -154,8 +215,8 @@ class Message:
             )
         )
 
-    def _server_error_delay(self, retry_index: int) -> float:
-        base = self.server_error_backoff[retry_index]
+    def _server_error_delay(self, backoff: tuple[float, ...], retry_index: int) -> float:
+        base = backoff[retry_index]
         if base <= 0 or self.server_error_jitter <= 0:
             return max(0.0, base)
         return base * random.uniform(max(0.0, 1.0 - self.server_error_jitter), 1.0 + self.server_error_jitter)
@@ -232,26 +293,32 @@ class Message:
                 # telethon internally catches this error and retries for us
                 self.tries += 2
                 self.server_error_tries += 1
-                exhausted = self.server_error_tries > len(self.server_error_backoff)
-                delay = 0.0 if exhausted else self._server_error_delay(self.server_error_tries - 1)
-                context = {
-                    'exception_type': type(e).__name__,
-                    'attempt': self.tries,
-                    'stage': 'send',
-                    'status': 'failed' if exhausted else 'pending',
-                }
-                if not exhausted:
-                    context['next_retry_at'] = datetime.now(timezone.utc) + timedelta(seconds=delay)
-                diagnostics.emit('delivery', 'error' if exhausted else 'warning',
-                                 'delivery.transport_failed' if exhausted else 'delivery.transport_retry',
-                                 'Telegram 发送重试已达上限，本条消息未完成发送。' if exhausted else 'Telegram 服务异常，正在按重试规则处理。',
-                                 target_id=self.user_id,
-                                 context=context)
+                policy = _server_error_policy.get()
+                backoff = (self.server_error_backoff
+                           if (policy is None or policy['backoff'] is None)
+                           else policy['backoff'])
+                report_exhausted = True if policy is None else policy['report_exhausted']
+                exhausted = self.server_error_tries > len(backoff)
+                delay = 0.0 if exhausted else self._server_error_delay(backoff, self.server_error_tries - 1)
+                if not exhausted or report_exhausted:
+                    context = {
+                        'exception_type': type(e).__name__,
+                        'attempt': self.tries,
+                        'stage': 'send',
+                        'status': 'failed' if exhausted else 'pending',
+                    }
+                    if not exhausted:
+                        context['next_retry_at'] = datetime.now(timezone.utc) + timedelta(seconds=delay)
+                    diagnostics.emit('delivery', 'error' if exhausted else 'warning',
+                                     'delivery.transport_failed' if exhausted else 'delivery.transport_retry',
+                                     'Telegram 发送重试已达上限，本条消息未完成发送。' if exhausted else 'Telegram 服务异常，正在按重试规则处理。',
+                                     target_id=self.user_id,
+                                     context=context)
                 if exhausted:
                     raise e
                 logger.warning(
                     f'Telegram server error ({type(e).__name__}) sending to {self.user_id}, '
-                    f'retrying in {delay:.1f}s ({self.server_error_tries}/{len(self.server_error_backoff)})'
+                    f'retrying in {delay:.1f}s ({self.server_error_tries}/{len(backoff)})'
                 )
                 await asyncio.sleep(delay)
             except TimedOutError as e:

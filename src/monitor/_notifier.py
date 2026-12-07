@@ -21,10 +21,11 @@ import asyncio
 import re
 from collections import defaultdict, Counter
 from telethon import hints
-from telethon.errors import BadRequestError
-from traceback import format_exc
+from telethon.errors import BadRequestError, ServerError
+from traceback import format_exc, format_exception
 
 from ._common import logger, TIMEOUT
+from ._retry_queue import PendingDelivery, delivery_retry_queue
 from ._stat import NotifierStat
 from .. import db, env, web
 from ..command import inner
@@ -35,12 +36,53 @@ from ..helpers.bg import bg
 from ..helpers.pipeline import SameFuncPipelineContextManager, StopPipeline
 from ..helpers.timeout import BatchTimeout
 from ..i18n import i18n
+from ..parsing.message import server_error_retry_policy
 from ..parsing.post import get_post_from_entry, Post
 from ..management import diagnostics
 from ..management import articles as article_history
 from ..management import send_guard
 
 null_ctx_obj: Final[nullcontext] = nullcontext()
+
+
+def _rpc_detail(error: BaseException) -> str:
+    detail = type(error).__name__
+    rpc_code = getattr(error, 'message', None)
+    # Fixed Telegram RPC identifiers are safe; arbitrary exception text
+    # may contain posts, URLs or request objects and is excluded.
+    if isinstance(rpc_code, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,79}', rpc_code):
+        detail += '; ' + rpc_code
+    return detail
+
+
+async def report_send_error(post: Union[str, Post], user_id: int, error: BaseException) -> None:
+    feed_link = getattr(post, 'feed_link', None)
+    link = getattr(post, 'link', None)
+    title = getattr(post, 'title', None)
+    feed_title = getattr(post, 'feed_title', None)
+    author = getattr(post, 'author', None)
+    trace = ''.join(format_exception(type(error), error, error.__traceback__)).replace('\n', '<br>')
+    try:
+        error_message = Post(
+            f'Something went wrong while sending this post (feed: {feed_link}, user: {user_id}). '
+            'Please check:<br><br>' + trace,
+            title=title,
+            feed_title=feed_title,
+            link=link,
+            author=author,
+            feed_link=feed_link,
+        )
+        await error_message.send_formatted_post(env.ERROR_LOGGING_CHAT, send_mode=2)
+    except Exception as e:
+        logger.error(
+            f'Failed to send sending error message for {link} '
+            f'(feed: {feed_link}, user: {user_id}):',
+            exc_info=e,
+        )
+        await env.bot.send_message(
+            env.ERROR_LOGGING_CHAT,
+            'An sending error message cannot be sent, please check the logs.',
+        )
 
 
 class Notifier:
@@ -96,12 +138,7 @@ class Notifier:
         detail = ''
         if error is not None:
             context['exception_type'] = type(error).__name__
-            detail = type(error).__name__
-            rpc_code = getattr(error, 'message', None)
-            # Fixed Telegram RPC identifiers are safe; arbitrary exception text
-            # may contain posts, URLs or request objects and is excluded.
-            if isinstance(rpc_code, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,79}', rpc_code):
-                detail += '; ' + rpc_code
+            detail = _rpc_detail(error)
         diagnostics.emit('delivery', level, code, message,
                          feed_id=self._feed.id, target_id=sub.user_id if sub is not None else None,
                          detail=detail, context=context)
@@ -213,7 +250,7 @@ class Notifier:
                 post = await self._get_post(idx)
             if post:
                 outcome.update(status='unconfirmed', detail='Telegram 未确认完整发送。')
-                await self._do_send(sub, post, article_result=outcome)
+                await self._do_send(sub, post, article_result=outcome, entry=entry)
             else:
                 outcome['detail'] = '文章解析失败，未能生成推送内容。'
         except asyncio.CancelledError:
@@ -322,17 +359,24 @@ class Notifier:
 
         logger.debug(f'Deactivated {sub_count} subs: {feed_description}')
 
-    async def _do_send(self, sub: db.Sub, post: Union[str, Post], *, article_result=None) -> None:
+    async def _do_send(self, sub: db.Sub, post: Union[str, Post], *,
+                       article_result=None, entry: Optional[MutableMapping] = None) -> None:
         self._stat.start()
         try:
-            if article_result is None:
+            if article_result is None and entry is None:
                 await self._send(sub, post)
             else:
-                await self._send(sub, post, article_result=article_result)
+                kwargs: dict[str, Any] = {}
+                if article_result is not None:
+                    kwargs['article_result'] = article_result
+                if entry is not None:
+                    kwargs['entry'] = entry
+                await self._send(sub, post, **kwargs)
         finally:
             self._stat.finish()
 
-    async def _send(self, sub: db.Sub, post: Union[str, Post], *, article_result=None) -> None:
+    async def _send(self, sub: db.Sub, post: Union[str, Post], *,
+                    article_result=None, entry: Optional[MutableMapping] = None) -> None:
         user_id = sub.user_id
         try:
             try:
@@ -357,11 +401,34 @@ class Notifier:
                 if isinstance(post, str):
                     await env.bot.send_message(user_id, post, parse_mode='html', silent=not sub.notify)
                     return None
-                if self._resolve_subscription is None:
-                    delivered = await post.send_formatted_post_according_to_sub(sub)
-                else:
-                    with send_guard.enforce(lambda: self._resolve_subscription(sub), sub.user_id):
+                if delivery_retry_queue.has_pending(user_id):
+                    pending = PendingDelivery(
+                        feed=self._feed,
+                        sub=sub,
+                        post=post,
+                        entry=entry,
+                        article_journal=self._articles if entry is not None else None,
+                        article_source=self._article_source,
+                        resolve_subscription=self._resolve_subscription,
+                        on_blocked=self._on_blocked,
+                    )
+                    next_retry_at = delivery_retry_queue.enqueue(pending)
+                    if next_retry_at is not None:
+                        if article_result is not None:
+                            article_result.update(status='queued', detail='目标会话正在等待延迟重试，已按顺序排队。')
+                        diagnostics.emit('delivery', 'warning', 'delivery.transport_retry',
+                                         '目标会话正在延迟重试，本条消息已按顺序排队。',
+                                         feed_id=self._feed.id, target_id=user_id,
+                                         context={'stage': 'send', 'status': 'pending',
+                                                  'next_retry_at': next_retry_at})
+                        return None
+                partial_state: dict = {}
+                with server_error_retry_policy(report_exhausted=False, capture_partial=partial_state):
+                    if self._resolve_subscription is None:
                         delivered = await post.send_formatted_post_according_to_sub(sub)
+                    else:
+                        with send_guard.enforce(lambda: self._resolve_subscription(sub), sub.user_id):
+                            delivered = await post.send_formatted_post_according_to_sub(sub)
                 if article_result is not None:
                     article_result.update(status='sent' if delivered is True else 'unconfirmed',
                                           detail='' if delivered is True else 'Telegram 未确认完整发送。')
@@ -385,6 +452,35 @@ class Notifier:
                     self._diagnose('delivery.blocked', '机器人无法向此会话发送消息。', sub, e)
                     return await self._on_blocked(user_id=user_id, err_msg=e.message)
                 self._diagnose('delivery.failed', 'Telegram 推送失败。', sub, e)
+            except ServerError as e:
+                pending = PendingDelivery(
+                    feed=self._feed,
+                    sub=sub,
+                    post=post,
+                    entry=entry,
+                    article_journal=self._articles if entry is not None else None,
+                    article_source=self._article_source,
+                    resolve_subscription=self._resolve_subscription,
+                    on_blocked=self._on_blocked,
+                    partial=partial_state.get('partial'),
+                )
+                next_retry_at = delivery_retry_queue.enqueue(pending)
+                if next_retry_at is not None:
+                    if article_result is not None:
+                        article_result.update(status='queued', detail='Telegram 服务异常，已进入延迟重试队列。')
+                    diagnostics.emit('delivery', 'warning', 'delivery.transport_retry',
+                                     'Telegram 服务持续异常，已加入延迟重试队列。',
+                                     feed_id=self._feed.id, target_id=user_id,
+                                     context={'exception_type': type(e).__name__, 'stage': 'send',
+                                              'status': 'pending', 'next_retry_at': next_retry_at})
+                    logger.warning(
+                        f'Deferred {getattr(post, "link", None)} '
+                        f'(feed: {getattr(post, "feed_link", None)}, user: {user_id}) '
+                        f'to delayed retry queue ({type(e).__name__})'
+                    )
+                    return None
+                self._diagnose('delivery.transport_failed', 'Telegram 发送重试已达上限，本条消息未完成发送。', sub, e)
+                raise
         except send_guard.SendStopped as error:
             if article_result is not None:
                 article_result.update(status=error.status, detail=error.detail)
@@ -394,28 +490,9 @@ class Notifier:
             if article_result is not None:
                 article_result.update(status='failed', detail=type(e).__name__)
             self._diagnose('delivery.failed', 'Telegram 推送失败。', sub, e)
-            logger.error(f'Failed to send {post.link} (feed: {post.feed_link}, user: {sub.user_id}):', exc_info=e)
-            try:
-                error_message = Post(
-                    f'Something went wrong while sending this post (feed: {post.feed_link}, user: {sub.user_id}). '
-                    'Please check:<br><br>' + format_exc().replace('\n', '<br>'),
-                    title=post.title,
-                    feed_title=post.feed_title,
-                    link=post.link,
-                    author=post.author,
-                    feed_link=post.feed_link,
-                )
-                await error_message.send_formatted_post(env.ERROR_LOGGING_CHAT, send_mode=2)
-            except Exception as e:
-                logger.error(
-                    f'Failed to send sending error message for {post.link} '
-                    f'(feed: {post.feed_link}, user: {sub.user_id}):',
-                    exc_info=e,
-                )
-                await env.bot.send_message(
-                    env.ERROR_LOGGING_CHAT,
-                    'An sending error message cannot be sent, please check the logs.',
-                )
+            logger.error(f'Failed to send {getattr(post, "link", None)} '
+                         f'(feed: {getattr(post, "feed_link", None)}, user: {sub.user_id}):', exc_info=e)
+            await report_send_error(post, sub.user_id, e)
         return None
 
     async def _on_blocked(self, user_id: int, err_msg: str):

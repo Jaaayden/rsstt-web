@@ -289,6 +289,8 @@ async def lazy():
 
 async def post():
     logger.info('Exiting gracefully...')
+    from .monitor._retry_queue import delivery_retry_queue
+    await delivery_retry_queue.close()
     from .management import server as management_server
     await management_server.stop()
     tasks = [
