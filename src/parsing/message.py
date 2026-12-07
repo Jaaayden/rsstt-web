@@ -19,6 +19,8 @@ from typing import Union, Optional
 from collections.abc import Sequence
 
 import asyncio
+import random
+from datetime import datetime, timedelta, timezone
 from telethon.tl import types, functions
 from telethon.errors.rpcbaseerrors import TimedOutError
 from telethon.errors.rpcerrorlist import SlowModeWaitError, FloodWaitError, ServerError
@@ -119,6 +121,8 @@ class MessageDispatcher:
 class Message:
     no_retry = False
     max_tries = 2 * 2  # telethon internally tries twice
+    server_error_backoff: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
+    server_error_jitter: float = 0.15
     __overall_concurrency = 30
     __overall_semaphore = asyncio.BoundedSemaphore(__overall_concurrency)
 
@@ -138,6 +142,7 @@ class Message:
         self.link_preview = link_preview
         self.silent = silent
         self.tries = 0
+        self.server_error_tries = 0
 
         self.attributes = (
             (types.DocumentAttributeVideo(0, 0, 0),)
@@ -149,10 +154,17 @@ class Message:
             )
         )
 
+    def _server_error_delay(self, retry_index: int) -> float:
+        base = self.server_error_backoff[retry_index]
+        if base <= 0 or self.server_error_jitter <= 0:
+            return max(0.0, base)
+        return base * random.uniform(max(0.0, 1.0 - self.server_error_jitter), 1.0 + self.server_error_jitter)
+
     # noinspection PyProtectedMember
     async def send(self, reply_to: Union[int, types.Message, None] = None) \
             -> Optional[Union[types.Message, list[types.Message]]]:
         msg_lock, flood_lock = locks.user_msg_locks(self.user_id)
+        album_random_ids: Optional[list[int]] = None
         while True:
             try:
                 async with flood_lock:
@@ -167,9 +179,12 @@ class Message:
                         if self.media_type == MEDIA_GROUP:
                             # Extracted from telethon.client.uploads.UploadMethods._send_album()
                             media = []
-                            for medium in self.media:
+                            for index, medium in enumerate(self.media):
                                 _, fm, _ = await env.bot._file_to_media(medium)
-                                media.append(types.InputSingleMedia(fm, message=''))
+                                random_id = album_random_ids[index] if album_random_ids is not None else None
+                                media.append(types.InputSingleMedia(fm, message='', random_id=random_id))
+                            if album_random_ids is None:
+                                album_random_ids = [m.random_id for m in media]
                             media[-1].message = self.plain_text or ''
                             media[-1].entities = self.format_entities or None
                             entity = await env.bot.get_input_entity(self.user_id)
@@ -216,15 +231,29 @@ class Message:
             except ServerError as e:
                 # telethon internally catches this error and retries for us
                 self.tries += 2
-                exhausted = self.tries >= self.max_tries
+                self.server_error_tries += 1
+                exhausted = self.server_error_tries > len(self.server_error_backoff)
+                delay = 0.0 if exhausted else self._server_error_delay(self.server_error_tries - 1)
+                context = {
+                    'exception_type': type(e).__name__,
+                    'attempt': self.tries,
+                    'stage': 'send',
+                    'status': 'failed' if exhausted else 'pending',
+                }
+                if not exhausted:
+                    context['next_retry_at'] = datetime.now(timezone.utc) + timedelta(seconds=delay)
                 diagnostics.emit('delivery', 'error' if exhausted else 'warning',
                                  'delivery.transport_failed' if exhausted else 'delivery.transport_retry',
                                  'Telegram 发送重试已达上限，本条消息未完成发送。' if exhausted else 'Telegram 服务异常，正在按重试规则处理。',
                                  target_id=self.user_id,
-                                 context={'exception_type': type(e).__name__, 'attempt': self.tries,
-                                          'stage': 'send', 'status': 'failed' if exhausted else 'pending'})
-                if self.tries >= self.max_tries:
+                                 context=context)
+                if exhausted:
                     raise e
+                logger.warning(
+                    f'Telegram server error ({type(e).__name__}) sending to {self.user_id}, '
+                    f'retrying in {delay:.1f}s ({self.server_error_tries}/{len(self.server_error_backoff)})'
+                )
+                await asyncio.sleep(delay)
             except TimedOutError as e:
                 # telethon does not catch this error or retry for us, so we do it ourselves
                 self.tries += 1
