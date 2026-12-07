@@ -1,6 +1,6 @@
 import asyncio
 import importlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -135,18 +135,19 @@ async def test_cached_and_full_answers_with_nothing_new_share_one_row(logged):
 
 async def test_history_written_before_the_change_is_folded_once(logged):
     db, feed = logged.store.db, str(logged.feed.id)
+    day = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
     stretch = [('unchanged', 200, 34, 3), ('not_modified', 304, None, 1), ('unchanged', 200, 34, 6), ('not_modified', 304, None, 1),
                ('updated', 200, 34, 1), ('not_modified', 304, None, 1)]
     for number, (status, http, entries, count) in enumerate(stretch):
         await db.execute('INSERT INTO fetch_runs(at,last_at,count,feed_id,status,http_status,entries,new_entries,ms_min,ms_max,ms_sum) '
-                         'VALUES (?,?,?,?,?,?,?,?,?,?,?)', (f'2026-11-03T0{number}:00:00+00:00', f'2026-11-03T0{number}:30:00+00:00', count, feed, status,
+                         'VALUES (?,?,?,?,?,?,?,?,?,?,?)', (f'{day}T0{number}:00:00+00:00', f'{day}T0{number}:30:00+00:00', count, feed, status,
                                                             http, entries, 2 if status == 'updated' else 0, 40 + number, 90, 60 * count))
     await db.execute('DELETE FROM meta WHERE key=?', ('fetch_runs_merged',))  # as on a database written by an older version
     await db.commit()
     await diagnostics._merge_stored_runs(db)
     rows = (await runs(logged))['items']
     assert [(r['status'], r['entries'], r['count']) for r in rows] == [('not_modified', None, 1), ('updated', 34, 1), ('unchanged', 34, 11)]
-    assert rows[2]['at'].startswith('2026-11-03T00:00') and rows[2]['last_at'].startswith('2026-11-03T03:30')
+    assert rows[2]['at'].startswith(f'{day}T00:00') and rows[2]['last_at'].startswith(f'{day}T03:30')
     assert rows[2]['duration_min'] == 40 and rows[2]['duration_ms'] == round((180 + 60 + 360 + 60) / 11)
     await diagnostics._merge_stored_runs(db)  # already done: a second start changes nothing
     assert (await runs(logged))['total'] == 3
