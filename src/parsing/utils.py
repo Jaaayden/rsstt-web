@@ -253,6 +253,7 @@ async def parse_entry(entry, feed_link: Optional[str] = None):
         content: str = ''
         link: Optional[str] = None
         author: Optional[str] = None
+        source_title: Optional[str] = None
         tags: Optional[list[str]] = None
         title: Optional[str] = None
         enclosures: list[Enclosure] = None
@@ -280,6 +281,9 @@ async def parse_entry(entry, feed_link: Optional[str] = None):
 
     if (author := entry.get('author')) and isinstance(author, str):
         EntryParsed.author = await ensure_plain(author) or None
+    if (source := entry.get('source')) and isinstance(source, dict):
+        if (source_title := source.get('title')) and isinstance(source_title, str):
+            EntryParsed.source_title = await ensure_plain(source_title) or None
     if (title := entry.get('title')) and isinstance(title, str):
         EntryParsed.title = await ensure_plain(title, enable_emojify=True) or None
     if (tags := entry.get('tags')) and isinstance(tags, list) and len(tags) > 0:

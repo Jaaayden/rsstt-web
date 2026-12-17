@@ -84,7 +84,8 @@ class PostFormatter:
                  author: Optional[str] = None,
                  tags: Optional[list[str]] = None,
                  feed_link: str = None,
-                 enclosures: list[utils.Enclosure] = None):
+                 enclosures: list[utils.Enclosure] = None,
+                 source_title: Optional[str] = None):
         """
         :param html: HTML content
         :param title: post title
@@ -93,6 +94,7 @@ class PostFormatter:
         :param author: post author
         :param tags: post tags
         :param feed_link: the url of the feed where the post from
+        :param source_title: entry source title (e.g. from bundled feeds)
         """
         self.html = html
         self.title = title
@@ -102,6 +104,7 @@ class PostFormatter:
         self.tags = tags
         self.feed_link = feed_link
         self.enclosures = enclosures
+        self.source_title = source_title
 
         self.parsed: bool = False
         self.html_tree: Optional[HtmlTree] = None
@@ -169,7 +172,7 @@ class PostFormatter:
         assert display_media in {DISABLE, AUTO, ONLY_MEDIA_NO_CONTENT}
         assert style in {RSSTT, FLOWERSS}
 
-        sub_title = (sub_title or self.feed_title)
+        sub_title = (self.source_title or sub_title or self.feed_title)
         tags = tags or []
 
         param_hash = f'{sub_title}|{tags}|{send_mode}|{length_limit}|{link_preview}|' \
@@ -421,7 +424,7 @@ class PostFormatter:
         #   LINK_MESSAGE || NO_VIA: (* nothing)
         #   NORMAL_MESSAGE: source (* text link)
 
-        feed_title = sub_title or self.feed_title
+        feed_title = sub_title or self.source_title or self.feed_title
         title = self.title or 'Untitled'
 
         # ---- hashtags ----
@@ -596,7 +599,7 @@ class PostFormatter:
             self.telegraph_link = await tgraph.TelegraphIfy(html,
                                                             title=self.title,
                                                             link=self.link,
-                                                            feed_title=self.feed_title,
+                                                            feed_title=self.source_title or self.feed_title,
                                                             author=self.author,
                                                             feed_link=self.feed_link).telegraph_ify()
             return self.telegraph_link

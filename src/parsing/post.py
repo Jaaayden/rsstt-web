@@ -34,7 +34,8 @@ async def get_post_from_entry(entry, feed_title: str, feed_link: str = None) -> 
         author=entry_parsed.author,
         tags=entry_parsed.tags,
         feed_link=feed_link,
-        enclosures=entry_parsed.enclosures
+        enclosures=entry_parsed.enclosures,
+        source_title=entry_parsed.source_title
     )
 
 
@@ -47,7 +48,8 @@ class Post:
                  author: Optional[str] = None,
                  tags: Optional[list[str]] = None,
                  feed_link: Optional[str] = None,
-                 enclosures: list[Enclosure] = None):
+                 enclosures: list[Enclosure] = None,
+                 source_title: Optional[str] = None):
         """
         :param html: HTML content
         :param title: post title
@@ -56,6 +58,7 @@ class Post:
         :param author: post author
         :param tags: post tags
         :param feed_link: the url of the feed where the post from
+        :param source_title: entry source title (e.g. from bundled feeds)
         """
         self.html = html
         self.title = title
@@ -65,6 +68,7 @@ class Post:
         self.tags = tags
         self.feed_link = feed_link
         self.enclosures = enclosures
+        self.source_title = source_title
 
         self.post_formatter = PostFormatter(
             html=self.html,
@@ -74,7 +78,8 @@ class Post:
             author=self.author,
             tags=self.tags,
             feed_link=self.feed_link,
-            enclosures=self.enclosures
+            enclosures=self.enclosures,
+            source_title=self.source_title
         )
 
     async def send_formatted_post_according_to_sub(self, sub: db.Sub):
