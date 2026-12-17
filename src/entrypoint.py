@@ -293,11 +293,13 @@ async def post():
     await delivery_retry_queue.close()
     from .management import server as management_server
     await management_server.stop()
+    from .web import req as web_req
     tasks = [
         asyncio.shield(loop.create_task(db.close())),
         loop.create_task(tgraph.close()),
         loop.create_task(bg.close()),
         loop.create_task(queued.close()),
+        loop.create_task(web_req.close_connectors()),
     ]
     if scheduler.running:
         scheduler.shutdown(wait=False)

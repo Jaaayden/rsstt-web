@@ -65,29 +65,6 @@ RUN \
 
 #-----------------------------------------------------------------------------------------------------------------------
 
-FROM buildpack-deps:bookworm AS mimalloc-builder
-
-WORKDIR /mimalloc
-
-RUN \
-    set -ex && \
-    apt-get update && \
-    apt-get install -yq --no-install-recommends \
-        cmake \
-    && \
-    curl -sL https://github.com/microsoft/mimalloc/archive/refs/tags/v2.0.9.tar.gz | tar -zxf - --strip-components=1 && \
-    mkdir -p build/lib && \
-    cd build && \
-    cmake .. && \
-    make mimalloc -j$((`nproc`+1)) && \
-    ln libmimalloc.so* lib/ && \
-    apt-get purge -yq --auto-remove \
-        cmake \
-    && \
-    rm -rf /var/lib/apt/lists/*
-
-#-----------------------------------------------------------------------------------------------------------------------
-
 FROM python:3.13-bookworm AS app-builder
 
 WORKDIR /app
@@ -150,9 +127,8 @@ ENV \
     RAPIDFUZZ_IMPLEMENTATION=cpp \
     PYTHONMALLOC=pymalloc \
     LD_PRELOAD=libjemalloc.so.2 \
-    MALLOC_CONF=background_thread:true,max_background_threads:1,metadata_thp:auto,dirty_decay_ms:80000,muzzy_decay_ms:80000
+    MALLOC_CONF=background_thread:true,max_background_threads:1,metadata_thp:auto,dirty_decay_ms:10000,muzzy_decay_ms:10000
 
-COPY --from=mimalloc-builder /mimalloc/build/lib /usr/local/lib
 COPY --from=dep-builder /opt/venv /opt/venv
 COPY --from=app-builder /app-minimal /app
 

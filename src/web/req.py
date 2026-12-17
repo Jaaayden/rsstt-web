@@ -21,6 +21,7 @@ from collections.abc import Callable
 
 import re
 import ssl
+import weakref
 import asyncio
 import aiohttp
 import aiohttp.hdrs
@@ -54,6 +55,39 @@ def _fetch_ssl_context():
 
 
 __SSL_CONTEXT: Final = _fetch_ssl_context() if env.VERIFY_TLS else False
+
+_DIRECT_CONNECTORS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, aiohttp.TCPConnector]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_direct_connector(socket_family: int) -> aiohttp.TCPConnector:
+    loop = asyncio.get_running_loop()
+    pool = _DIRECT_CONNECTORS.get(loop)
+    if pool is None:
+        pool = {}
+        _DIRECT_CONNECTORS[loop] = pool
+    connector = pool.get(socket_family)
+    if connector is None or connector.closed:
+        connector = aiohttp.TCPConnector(
+            family=socket_family,
+            ssl=__SSL_CONTEXT,
+            limit=min(max(env.HTTP_CONCURRENCY, 1), 128),
+            limit_per_host=min(max(env.HTTP_CONCURRENCY_PER_HOST, 1), 16),
+            ttl_dns_cache=300,
+            keepalive_timeout=20,
+            enable_cleanup_closed=True,
+        )
+        pool[socket_family] = connector
+    return connector
+
+
+async def close_connectors():
+    with suppress(RuntimeError):
+        loop = asyncio.get_running_loop()
+        pool = _DIRECT_CONNECTORS.pop(loop, None)
+        if pool:
+            await asyncio.gather(*(connector.close() for connector in pool.values()), return_exceptions=True)
 
 DEFAULT_READ_BUFFER_SIZE: Final = 2 ** 16
 
@@ -214,7 +248,8 @@ async def _request(
 
     async def _fetch():
         async with aiohttp.ClientSession(
-                connector=proxy_connector,
+                connector=connector,
+                connector_owner=use_proxy,
                 headers=_headers,
                 cookie_jar=YummyCookieJar()
         ) as session:
@@ -225,7 +260,7 @@ async def _request(
                     read_until_eof=read_until_eof,
                     allow_redirects=allow_redirects,
             ) as response:
-                async with AiohttpUvloopTransportHotfix(response):
+                async with AiohttpUvloopTransportHotfix(response, keep_alive=(not use_proxy and read_until_eof)):
                     status = response.status
                     content = await resp_callback(response) if status == 200 else None
         status_url_history = [(resp.status, resp.url) for resp in response.history]
@@ -255,10 +290,10 @@ async def _request(
 
         if retry_in_v4_flag or tries > MAX_TRIES:
             socket_family = AF_INET
-        proxy_connector = (
+        connector = (
             ProxyConnector.from_url(proxy_url, family=socket_family, ssl=__SSL_CONTEXT)
             if use_proxy
-            else aiohttp.TCPConnector(family=socket_family, ssl=__SSL_CONTEXT)
+            else _get_direct_connector(socket_family)
         )
 
         try:

@@ -126,6 +126,17 @@ async def init():
             logger.error('Failed to fetch unapplied migrations', exc_info=e)
         exit(1)
     await effective_utils.init()
+    if DB_TYPE == DBType.SQLITE:
+        conn = Tortoise.get_connection('default')
+        for pragma in (
+            'PRAGMA journal_mode=WAL',
+            'PRAGMA synchronous=NORMAL',
+            'PRAGMA cache_size=-4000',
+            'PRAGMA temp_store=MEMORY',
+            'PRAGMA wal_autocheckpoint=1000',
+            'PRAGMA busy_timeout=5000',
+        ):
+            await conn.execute_query(pragma)
     logger.info('Successfully connected to the DB')
 
 

@@ -63,10 +63,14 @@ else:
 
 
 class AiohttpUvloopTransportHotfix(AbstractAsyncContextManager):
-    def __init__(self, response: ClientResponse):
+    def __init__(self, response: ClientResponse, keep_alive: bool = False):
+        self._response = response
         self.transport = response.connection and response.connection.transport
+        self._keep_alive = keep_alive
 
     async def __aexit__(self, exc_type, exc_value, traceback):
+        if self._keep_alive and exc_type is None and self._response.content.at_eof():
+            return
         if self.transport:
             self.transport.abort()
 

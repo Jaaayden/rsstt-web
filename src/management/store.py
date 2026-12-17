@@ -42,7 +42,10 @@ class Store:
         self.db.row_factory = aiosqlite.Row
         await self.db.executescript('''
             PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=FULL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA cache_size=-4000;
+            PRAGMA temp_store=MEMORY;
+            PRAGMA wal_autocheckpoint=1000;
             PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS feed_fetch_options (url TEXT PRIMARY KEY, user_agent TEXT NOT NULL);
             -- Proxy per feed URL: 'direct' or a proxy URL (may contain credentials, hence a sensitive backup component).
