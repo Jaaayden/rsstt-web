@@ -28,6 +28,12 @@ The console runs in the same Python process as the bot. The front end is build-f
 | Logs          | Every fetch failure, delivery problem, notification and system event, with the cause spelled out (e.g. “HTTP 403 · access denied”, “timed out”).                               |
 | Settings      | Global subscription rules, notifications (DM via this bot, or Telegram/Bark/ntfy/Webhook), runtime configuration, backup & restore, API tokens, account security.               |
 
+**Delivery guard** is off by default. Enable notifications and Bark in Settings → Notifications, then enable protection. A feed can inherit, disable or customize protection for all its recipients under Subscriptions → Guard.
+
+- Scheduled and manual update checks count unseen posts older than 72 hours per feed. More than 20 in one fetch or more than 30 in a rolling 60-minute window blocks only old posts in the triggering batch. Recent and undated posts pass through. Earlier deliveries are not recalled.
+- A fixed 6-hour hold blocks further old posts without extending the timer. All five limits are configurable. Counting starts over after release. Bark alerts immediately and sends one inclusive digest if more blocks occur within 15 minutes.
+- Settings → Guard history lets admins release a hold, replay selected posts to their original chat or ignore the remaining batch for that chat. Permissions are rechecked. Unconfirmed sends are not retried automatically. Local snapshots expire after 7 days with hourly cleanup. Logical backups retain feed overrides but exclude active holds, counters and replay records. Global rules are part of notification configuration.
+
 <p align="center">
   <img src="docs/resources/console-chats.png" width="49%" alt="Chat management">
   <img src="docs/resources/console-subscription.png" width="49%" alt="Subscription recipients (dark)">

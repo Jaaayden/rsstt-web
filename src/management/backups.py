@@ -30,7 +30,7 @@ COMPONENTS = {
     'notification_secrets': ('notify_config',),
     'feed_proxies': ('feed_proxies',),  # proxy addresses may contain credentials
 }
-EXTENSION_DATA = ('metrics_hourly', 'notify_seen', 'feed_fetch_options', 'chat_events', 'diagnostic_events')
+EXTENSION_DATA = ('metrics_hourly', 'notify_seen', 'feed_fetch_options', 'chat_events', 'diagnostic_events', 'guard_feed')
 META_KEYS = ('started_at', 'attention_threshold', 'hourly_started_at', 'diagnostics_started_at')
 OPTION_KEYS = ('default_interval', 'minimal_interval', 'user_sub_limit',
                'channel_or_group_sub_limit', 'sub_limit_reached_message')
@@ -165,6 +165,10 @@ def capture(connection, options, console=None):
         rows = []
         for row in connection.execute(f'SELECT * FROM {schema}.{ident(table)}{clause}', args):
             row = [{'blob': base64.b64encode(v).decode()} if isinstance(v, bytes) else v for v in row]
+            if table == 'guard_feed':
+                if not row[cols.index('rules')]:
+                    continue
+                row[cols.index('until_at')] = 0
             budget += len(encode(row))
             if budget > MAX_BYTES - 4096 or len(rows) >= 100000:
                 raise BackupError('备份超出大小或单表 100000 行限制。')
@@ -297,6 +301,14 @@ def apply_rows(connection, package, options):
                 scope = json.loads(values['targets'])
                 if scope is not None and (not isinstance(scope, list) or any(not isinstance(v, str) or not re.fullmatch(r'-?[0-9]+', v) for v in scope)):
                     raise BackupError('连接令牌会话范围无效。')
+            if table == 'guard_feed':
+                from .delivery_guard import encode_rules, Problem
+                try:
+                    encode_rules(json.loads(values['rules']))
+                    if values['until_at'] != 0:
+                        raise ValueError
+                except (Problem, TypeError, ValueError) as error:
+                    raise BackupError('推送保护参数超出范围。') from error
             if table == 'console_admin':
                 if values.get('id') != 1 or not isinstance(values.get('username'), str) or not 1 <= len(values['username']) <= 80:
                     raise BackupError('管理员记录无效。')
@@ -341,7 +353,10 @@ def apply_rows(connection, package, options):
         connection.execute('DELETE FROM console.notify_jobs')
     # The disposable article cache refers to upstream numeric IDs. They may be
     # reused by restored data, so no old delivery evidence may survive a restore.
-    for cache in ('article_deliveries', 'article_cache'):
+    if 'guard_feed' not in package['manifest'].get('extensions', []) and connection.execute(
+            "SELECT 1 FROM console.sqlite_master WHERE type='table' AND name='guard_feed'").fetchone():
+        connection.execute('DELETE FROM console.guard_feed')
+    for cache in ('article_deliveries', 'article_cache', 'guard_samples', 'guard_runs', 'guard_posts', 'guard_review'):
         if connection.execute('SELECT 1 FROM console.sqlite_master WHERE type=\'table\' AND name=?', (cache,)).fetchone():
             connection.execute(f'DELETE FROM console.{ident(cache)}')
     connection.execute("DELETE FROM console.meta WHERE key='articles_started_at'")

@@ -36,6 +36,8 @@ import { BatchSettings } from "./batch-settings.js";
 import { EventRow, RunsPanel, RUN_FILTERS } from "./page-logs.js";
 import { ProxyField, ProxyTestResult, emptyProxy, proxyValue, proxyChanged, proxyReady, savedText } from "./proxy.js";
 
+import { FeedGuard } from "./guard.js";
+
 const STATUS = () => [
     ["", L("全部状态", "Any status")],
     ["active", L("启用", "Active")],
@@ -688,6 +690,7 @@ export function SubDrawer({ id, row, onClose, onChanged, threshold }) {
                             ["settings", L("设置", "Settings")],
                             ["recipients", L("接收会话", "Recipients")],
                             ...(app.info.features.articles ? [["articles", L("最近文章", "Recent posts")]] : []),
+                            ["guard", L("推送保护", "Guard")],
                             ["fetch", L("抓取", "Fetching")],
                             ...(app.info.features.diagnostics ? [["logs", L("日志", "Logs"), s.errors || null]] : []),
                         ]}
@@ -708,6 +711,7 @@ export function SubDrawer({ id, row, onClose, onChanged, threshold }) {
                             />`
                           : tab === "articles"
                             ? html`<${Articles} sub=${s} />`
+                            : tab === "guard" ? html`<${FeedGuard} feed=${s.feed_id} key=${s.feed_id} />`
                             : tab === "fetch"
                               ? html`<${Fetching} sub=${s} onChanged=${changed} />`
                               : html`<${FeedLogs} sub=${s} />`}`}
@@ -981,6 +985,7 @@ const DELIVERY = {
     unconfirmed: ["amber", () => L("结果未确认", "Unconfirmed")],
     stopped: ["neutral", () => L("已停止", "Stopped")],
     partial: ["amber", () => L("可能部分送达", "Possibly partial")],
+    guarded: ["amber", () => L("保护已拦截", "Blocked by guard")],
     not_recorded: ["neutral", () => L("无推送记录", "No record")],
 };
 
@@ -1144,7 +1149,10 @@ function Fetching({ sub, onChanged }) {
     const running = job && (job.status === "queued" || job.status === "running");
     const outcome = {
         updated: () =>
-            L(
+            job.result.guarded ? L(
+                `发现 ${job.result.new_entries} 篇新文章，推送保护拦截了 ${job.result.guarded} 篇。`,
+                `${job.result.new_entries} new posts, ${job.result.guarded} blocked by the delivery guard.`,
+            ) : L(
                 `发现 ${job.result.new_entries} 篇新文章，已交给推送队列。`,
                 `${job.result.new_entries} new posts found and queued for delivery.`,
             ),

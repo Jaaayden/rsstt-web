@@ -452,3 +452,80 @@ test("the version is shown on the sign-in page and in the sidebar; clicking copi
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(overflow).toBeLessThanOrEqual(0);
 });
+
+test("notifications: guard requires Bark and persists settings", async ({ page }) => {
+    await signIn(page, "/#settings?section=notifications");
+    const guard = page.getByRole("switch", { name: /拦截异常推送/ });
+    await expect(guard).toBeDisabled();
+    const setup = await page.request.patch("/api/notifications", {
+        headers: { Origin: new URL(page.url()).origin },
+        data: { policy: { enabled: true }, channels: { bark: { enabled: true, url: "https://example.invalid/demo" } } },
+    });
+    expect(setup.ok()).toBeTruthy();
+    await page.reload();
+    await guard.click();
+    await expect(guard).toBeChecked();
+    await expect(guard).toBeEnabled();
+    await expect(page.getByLabel(/旧文发布时间/)).toHaveValue("72");
+    await page.getByLabel(/旧文发布时间/).selectOption("48");
+    await expect(page.getByLabel(/旧文发布时间/)).toHaveValue("48");
+    await expect(guard).toBeEnabled();
+    await page.reload();
+    await expect(guard).toBeChecked();
+    await expect(page.getByLabel(/旧文发布时间/)).toHaveValue("48");
+    await expect(page.getByLabel(/单次新增旧文上限/)).toHaveValue("20");
+    await page.request.patch("/api/notifications", {
+        headers: { Origin: new URL(page.url()).origin },
+        data: { policy: { guard_enabled: false, guard_hours: 72, enabled: false }, channels: { bark: null } },
+    });
+});
+
+test("notifications: override one feed and open guard history", async ({page}) => {
+    await signIn(page, "/#subscriptions");
+    await page.locator("tbody tr .cell-title").first().click();
+    const drawer = page.locator(".drawer");
+    await drawer.getByRole("tab", {name:"推送保护"}).click();
+    const mode = drawer.getByLabel("当前源的推送保护");
+    await mode.selectOption("custom");
+    await expect(mode).toHaveValue("custom");
+    await drawer.getByLabel(/滚动统计窗口/).selectOption("120");
+    await expect(drawer.getByLabel(/滚动统计窗口/)).toHaveValue("120");
+    await mode.selectOption("inherit");
+    await expect(drawer.getByLabel(/滚动统计窗口/)).toHaveValue("60");
+    await drawer.getByText("查看保护记录").click();
+    await expect(page.getByText("暂无拦截记录")).toBeVisible();
+});
+
+test("notifications: review requires confirmation and scopes actions to one chat", async ({ page }) => {
+    const actions = [];
+    const at = Date.now() / 1000;
+    await page.route("**/api/guard?page=1", (route) => route.fulfill({json:{
+        items: [{id:1, name:"Test feed", at, reason:"window", total:35, blocked:31}], active:[], more:false,
+    }}));
+    await page.route("**/api/guard/runs/1", (route) => {
+        if (route.request().method() === "POST") {
+            actions.push(route.request().postDataJSON());
+            return route.fulfill({json:{ok:true}});
+        }
+        return route.fulfill({json:{offline:false,items:[1,2].map(sub => ({
+            id:44, sub, target:String(-sub), chat:"Chat "+sub, published:at-400000, title:"Old post",
+            status:actions.some(a => a.sub===String(sub))?"sent":"pending",
+        }))}});
+    });
+    await signIn(page, "/#settings?section=guard");
+    await page.getByRole("button",{name:"查看",exact:true}).click();
+    await page.getByLabel("接收会话").selectOption("2");
+    await page.getByRole("checkbox", {name:/Old post/}).check();
+    await page.getByRole("button",{name:/补发所选/}).click();
+    await expect(page.locator(".modal")).toContainText("Chat 2");
+    expect(actions).toHaveLength(0);
+    await page.locator(".modal").getByRole("button",{name:"确认"}).click();
+    await expect(page.getByText(/已补发/)).toBeVisible();
+    expect(actions).toEqual([{action:"replay", post:44, confirm:true, sub:"2"}]);
+    await page.getByLabel("接收会话").selectOption("1");
+    await page.getByRole("button",{name:"全部忽略"}).click();
+    await page.locator(".modal").getByRole("button",{name:"确认"}).click();
+    await expect.poll(()=>actions.length).toBe(2);
+    expect(actions[1].sub).toBe("1");
+    expect(actions[1].action).toBe("ignore");
+});

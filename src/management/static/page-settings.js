@@ -26,9 +26,12 @@ import {
 } from "./ui.js";
 import { L, api, qs, num, dateTime, readRoute, setParams, toast, download, app, emit, prefetch } from "./core.js";
 
+import { GuardFields, GuardHistory } from "./guard.js";
+
 const SECTIONS = [
     ["general", "sliders", () => L("订阅规则", "Subscription rules")],
     ["notifications", "bell", () => L("通知", "Notifications")],
+    ["guard", "shield", () => L("保护记录", "Guard history")],
     ["runtime", "server", () => L("运行配置", "Runtime")],
     ["backup", "archive", () => L("备份与恢复", "Backup & restore")],
     ["tokens", "key", () => L("API 访问", "API access")],
@@ -39,7 +42,7 @@ export function Settings() {
     useRoute();
     const { params } = readRoute();
     const section = SECTIONS.some(([k]) => k === params.section) ? params.section : "general";
-    const View = { general: General, notifications: Notifications, runtime: Runtime, backup: Backup, tokens: Tokens, account: Account }[
+    const View = { guard: GuardHistory, general: General, notifications: Notifications, runtime: Runtime, backup: Backup, tokens: Tokens, account: Account }[
         section
     ];
     return html`
@@ -353,6 +356,8 @@ function Notifications() {
         cancelled: L("已取消", "Cancelled"),
     };
     const eventName = {
+        "delivery.digest": L("推送保护汇总", "Guard digest"),
+        "delivery.guarded": L("推送保护", "Delivery guard"),
         "fetch.failed": L("抓取连续失败", "Feed failing"),
         "fetch.recovered": L("抓取恢复", "Feed recovered"),
         "user.first_seen": L("新会话", "New chat"),
@@ -422,6 +427,23 @@ function Notifications() {
             </div>
         <//>
         <${Card}
+            title=${L("推送保护", "Delivery guard")}
+            description=${L(
+                "每个源独立统计。超过单次或累计上限时仅拦截当批旧文。首次立即发送 Bark，15 分钟内有更多拦截时再发送一条汇总。",
+                "Per feed, only older posts are blocked when either limit is exceeded. Bark alerts immediately and summarizes further blocks after 15 minutes.",
+            )}
+        >
+            <${Switch}
+                label=${L("拦截异常推送并通知我", "Block abnormal deliveries and alert me")}
+                description=${L("请先开启通知并启用下方的 Bark 渠道。停用 Bark 前请先关闭保护。", "Enable notifications and Bark below first. Turn off protection before disabling Bark.")}
+                checked=${p.guard_enabled}
+                disabled=${!!busy || (!p.guard_enabled && (!p.enabled || !data.channels.bark?.enabled))}
+                onChange=${(v) => patch({ policy: { guard_enabled: v } }, "policy")}
+            />
+            <${GuardFields} busy=${!!busy} values=${p} change=${policy => patch({policy}, "policy")} />
+            <a class="link-btn" href="#settings?section=guard">${L("查看保护记录", "Review blocked posts")}</a>
+        <//>
+        <${Card}
             title=${L("发送渠道", "Channels")}
             description=${L("至少启用一个渠道才能收到通知。", "Enable at least one channel to receive notifications.")}
         >
@@ -472,7 +494,7 @@ function Notifications() {
                             (j) =>
                                 html`<div class="list-row">
                                     <span class="grow"
-                                        ><span class="title">${eventName[j.event] || j.event}</span
+                                        ><span class="title">${eventName[j.event] || j.event}${j.event === "delivery.guarded" ? ` · #${j.subject.split(":")[0]} · ${j.subject.split(":")[2]}` : ""}</span
                                         ><span class="meta"
                                             >${CHANNELS.find((c) => c.key === j.channel)?.name() || j.channel} ·
                                             ${dateTime(j.created)}${j.attempts > 1

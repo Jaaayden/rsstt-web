@@ -25,8 +25,8 @@ RETENTION = dict(per_feed=20, max_entries=10000)
 MAX_DELIVERIES = 50000
 MAX_PENDING_ARTICLES = 1024
 MAX_PENDING_DELIVERIES = 4096
-STATUSES = ('queued', 'sent', 'failed', 'unconfirmed')
-SOURCES = ('scheduled', 'manual', 'test', 'demo')
+STATUSES = ('queued', 'sent', 'failed', 'unconfirmed', 'guarded')
+SOURCES = ('scheduled', 'manual', 'test', 'demo', 'replay')
 _active = None
 
 
@@ -96,15 +96,15 @@ def article_key(entry):
     return hashlib.sha256(value.encode()).hexdigest() if value else None
 
 
-def _published(entry):
-    for field in ('published_parsed', 'updated_parsed'):
+def _published(entry, *, allow_updated=True):
+    for field in (('published_parsed', 'updated_parsed') if allow_updated else ('published_parsed',)):
         value = entry.get(field)
         if isinstance(value, (tuple, list)) and len(value) >= 9:
             try:
                 return datetime.fromtimestamp(calendar.timegm(value[:9]), timezone.utc).isoformat()
             except (ValueError, TypeError, OverflowError):
                 pass
-    for field in ('published', 'updated'):
+    for field in (('published', 'updated') if allow_updated else ('published',)):
         value = entry.get(field)
         if not isinstance(value, str) or len(value) > 200:
             continue

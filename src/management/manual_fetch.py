@@ -330,9 +330,13 @@ class ManualFetch:
         if not wf.rss_d.entries:
             raise Problem('该订阅源当前没有文章，无法测试推送最新一篇。', code='MANUAL_FETCH_EMPTY')
         entry = wf.rss_d.entries[0]
-        outcome = {'status': 'failed', 'detail': '测试推送未完成。'}
+        return await self.deliver(sub, entry, lambda: self.subscription(sub.id, principal), source='test')
+
+    async def deliver(self, sub, entry, resolve, *, source):
+        journal = getattr(self.store, 'articles', None)
+        outcome = {'status': 'failed', 'detail': '手动推送未完成。'}
         if journal:
-            await journal.mark(sub.feed_id, entry, sub.user_id, 'queued', source='test')
+            await journal.mark(sub.feed_id, entry, sub.user_id, 'queued', source=source)
         try:
             await self.service.gateway.inspect(sub.user_id)
             try:
@@ -341,10 +345,10 @@ class ManualFetch:
                 await self.delivery_error(sub, 'delivery.parse_failed', '文章解析失败，未能生成推送内容。', error, 'parse')
                 raise
             # A pause or ban while fetching/formatting takes effect before send.
-            sub = await self.subscription(sub.id, principal)
+            sub = await resolve()
             outcome.update(status='unconfirmed', detail='Telegram 未确认完整发送。')
             try:
-                with send_guard.enforce(lambda: self.subscription(sub.id, principal), sub.user_id):
+                with send_guard.enforce(resolve, sub.user_id):
                     confirmed = await post.send_formatted_post_according_to_sub(sub)
             except send_guard.SendStopped as error:
                 outcome.update(status=error.status, detail=error.detail)
@@ -362,13 +366,14 @@ class ManualFetch:
             outcome.update(status='sent', detail='')
             from . import metrics
             await metrics.record(delivered=1)
-            await self.store.diagnostics.record('delivery', 'info', 'manual.test_delivered', '测试文章已确认推送。',
+            await self.store.diagnostics.record('delivery', 'info', 'manual.test_delivered' if source == 'test' else 'delivery.replayed',
+                                                '测试文章已确认推送。' if source == 'test' else '拦截文章已确认补发。',
                                                 feed_id=sub.feed_id, target_id=sub.user_id,
                                                 context={'stage': 'send', 'status': 'sent'})
             return dict(outcome='test_delivered', new_entries=0, push_status='confirmed', affected_recipients=1)
         except asyncio.CancelledError:
             if outcome['status'] != 'sent':
-                outcome['detail'] = '测试推送已中断，请到目标会话确认送达情况。'
+                outcome['detail'] = '手动推送已中断，请到目标会话确认送达情况。'
             raise
         except Exception as error:
             if outcome['status'] == 'failed':
@@ -377,7 +382,7 @@ class ManualFetch:
         finally:
             if journal:
                 await journal.mark(sub.feed_id, entry, sub.user_id, outcome['status'],
-                                   detail=outcome['detail'], source='test')
+                                   detail=outcome['detail'], source=source)
 
     async def delivery_error(self, sub, code, message, error, stage):
         detail = type(error).__name__

@@ -11,10 +11,12 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from .service import Problem
+from . import delivery_guard
 
 active = None
 KINDS = ('bot', 'bark', 'telegram', 'webhook', 'ntfy')
-DEFAULT_POLICY = dict(enabled=False, threshold=3, cooldown=3600, new_users=True)
+DEFAULT_POLICY = dict(enabled=False, threshold=3, cooldown=3600, new_users=True,
+                      guard_enabled=False, guard_limit=20, guard_hours=72, guard_window=60, guard_count=30, guard_hold=6)
 
 
 class NotificationDeliveryError(RuntimeError):
@@ -76,6 +78,7 @@ class Notifications:
         await self.store.execute('CREATE TABLE IF NOT EXISTS notify_config (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
         await self.store.execute('CREATE TABLE IF NOT EXISTS notify_seen (kind TEXT, subject TEXT, latched INTEGER DEFAULT 0, last_at REAL DEFAULT 0, PRIMARY KEY(kind,subject))')
         await self.store.execute('CREATE TABLE IF NOT EXISTS notify_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT, event TEXT, subject TEXT, status TEXT, attempts INTEGER DEFAULT 0, due REAL, created REAL)')
+        await delivery_guard.initialize(self.store)
         return self
 
     async def baseline(self):
@@ -87,6 +90,7 @@ class Notifications:
     async def config(self):
         rows = await self.store.rows('SELECT value FROM notify_config WHERE id=1')
         self._cfg = json.loads(rows[0]['value']) if rows else dict(policy=DEFAULT_POLICY.copy(), channels={})
+        self._cfg['policy'] = {**DEFAULT_POLICY, **self._cfg['policy']}
         return json.loads(json.dumps(self._cfg))
 
     async def _fetch_is_routine(self, subject, count):
@@ -115,9 +119,11 @@ class Notifications:
             if not isinstance(policy, dict) or set(policy) - set(DEFAULT_POLICY):
                 raise Problem('通知策略字段无效。')
             for k, v in policy.items():
-                if k in ('enabled', 'new_users'):
+                if k in ('enabled', 'new_users', 'guard_enabled'):
                     if type(v) is not bool:
                         raise Problem('通知开关必须为布尔值。')
+                elif k in delivery_guard.RANGES:
+                    delivery_guard.validate(k, v)
                 elif type(v) is not int or not (1 <= v <= (100 if k == 'threshold' else 604800)):
                     raise Problem('阈值为 1–100，冷却为 1–604800 秒。')
             cfg['policy'].update(policy)
@@ -162,9 +168,19 @@ class Notifications:
                 if kind == 'ntfy' and (not re.fullmatch(r'[-_A-Za-z0-9]{1,64}', channel.get('topic', '')) or not isinstance(channel.get('token', ''), str) or not re.fullmatch(r'[\x21-\x7e]{0,256}', channel.get('token', ''))):
                     raise Problem('ntfy topic 或 Token 无效。')
                 cfg['channels'][kind] = channel
+            if cfg['policy']['guard_enabled'] and not (
+                    cfg['policy']['enabled'] and cfg['channels'].get('bark', {}).get('enabled')):
+                raise Problem('推送保护需要启用通知和 Bark。请先配置 Bark，或先关闭推送保护。')
             await self.store.execute('INSERT OR REPLACE INTO notify_config VALUES (1,?)', (json.dumps(cfg),))
             self._cfg = json.loads(json.dumps(cfg))  # keep the fast path's threshold current
         return await self.summary()
+
+    async def protect(self, feed_id, entries, now, subs=()):
+        async with self.lock:
+            cfg = self._cfg or await self.config()
+            if not cfg['policy']['guard_enabled']:
+                return entries, []
+            return await delivery_guard.protect(self, cfg, feed_id, entries, now, subs)
 
     async def safe_event(self, kind, subject, count):
         try:
@@ -280,8 +296,12 @@ class Notifications:
         return True
 
     async def run(self):
+        next_cleanup = time.time() + 3600
         while True:
             try:
+                if time.time() >= next_cleanup:
+                    await delivery_guard.cleanup(self.store, time.time())
+                    next_cleanup = time.time() + 3600
                 if not await self.drain_once():
                     await asyncio.sleep(1)
             except asyncio.CancelledError:
@@ -338,6 +358,23 @@ class Notifications:
                 if chats:
                     body += T('\n推送到：', '\nDelivers to: ') + T('、', ', ').join(chats)
                 body += link(f'logs?feed={subject}')
+            elif event == 'delivery.guarded':
+                from .diagnostics import text
+                *numbers, reason = subject.split(':')
+                fid, total, blocked, hours = map(int, numbers)
+                feed = await db.Feed.get_or_none(id=fid)
+                name = text(feed.title, 120) if feed and feed.title else f'#{fid}'
+                title = T(f'推送保护 · 已拦截 {blocked} 篇', f'Delivery guard · {blocked} blocked')
+                body = T(f'「{name}」新增 {total} 篇，放行 {total - blocked} 篇。',
+                         f'{name}: {total} new, {total - blocked} allowed.')
+                why = {'batch': T('单批超限', 'Batch limit'), 'window': T('累计超限', 'Rolling limit'),
+                       'hold': T('保护期内', 'Active hold')}[reason]
+                body += T(f'旧文超过 {hours} 小时。{why}，7 天内可在管理台补发。',
+                          f' Posts older than {hours} h. {why}. Review within 7 days.')
+                body += link('settings?section=guard')
+            elif event == 'delivery.digest':
+                title, body = await delivery_guard.digest(self.store, int(subject), T)
+                body += link('settings?section=guard')
             elif event == 'user.first_seen':
                 meta = (await self.store.target_map([int(subject)])).get(str(subject)) or {}
                 ident = int(subject)

@@ -576,6 +576,22 @@ class Monitor(Singleton):
                         for target in stopped_targets:
                             await journal.mark(feed.id, entry, target, 'failed',
                                 detail='会话已被暂停、封禁或退出，未提交推送。', source=article_source)
+        from ..management import notifications
+        if subs and notifications.active:
+            updated_entries, blocked = await notifications.active.protect(feed.id, updated_entries, now, subs)
+            if blocked and result is not None:
+                result.update(guarded=len(blocked))
+            if journal:
+                for entry in blocked:
+                    if article_history.article_key(entry) in article_keys:
+                        for sub in subs:
+                            await journal.mark(feed.id, entry, sub.user_id, 'guarded',
+                                               detail='推送保护已拦截，本次不发送。', source=article_source)
+            if not updated_entries:
+                if result is not None:
+                    result.update(push_status='guarded', affected_recipients=0)
+                stat.updated()
+                return
         notifier_options = dict(article_journal=journal, article_source=article_source,
                                 article_keys=article_keys) if journal or article_journal is False else {}
         if resolve_subscription is not None:

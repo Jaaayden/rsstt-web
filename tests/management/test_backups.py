@@ -299,3 +299,24 @@ async def test_feed_proxies_are_a_sensitive_backup_component(files):
     assert rows(console, 'SELECT count(*) FROM feed_proxies') == [(0,)]
     backups.restore(main, console, full, {'feed_proxies': True})  # opt-in restores them
     assert rows(console, 'SELECT proxy FROM feed_proxies') == [('socks5://proxy-user:very-secret@proxy.example.net:1080',)]
+
+
+async def test_guard_backup_keeps_overrides_without_replay_state(files):
+    from src.management import delivery_guard
+    main, console = files
+    store = await Store(console).open()
+    await delivery_guard.initialize(store)
+    await delivery_guard.save_rules(store, 1, {'mode': 'custom', 'guard_limit': 42})
+    await store.execute('UPDATE guard_feed SET until_at=9999999999')
+    await store.execute("INSERT INTO guard_samples VALUES (1,1,9,72)")
+    await store.execute("INSERT INTO guard_posts(title) VALUES ('private snapshot')")
+    await store.close()
+    raw = backups.export(main, console)
+    assert b'private snapshot' not in raw
+    with sql(console) as conn:
+        conn.execute('DELETE FROM guard_feed')
+    backups.restore(main, console, raw)
+    rules, until = rows(console, 'SELECT rules,until_at FROM guard_feed')[0]
+    assert json.loads(rules)['guard_limit'] == 42 and until == 0
+    assert not rows(console, 'SELECT * FROM guard_posts')
+    assert not rows(console, 'SELECT * FROM guard_samples')

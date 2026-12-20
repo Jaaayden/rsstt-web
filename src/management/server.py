@@ -701,6 +701,9 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
     from .manual_fetch import install as install_manual_fetch
     manual_fetch = install_manual_fetch(routes, service, admin, body, snapshot=snapshot)
 
+    from . import delivery_guard
+    delivery_guard.install(routes, notifier, manual_fetch, admin, body)
+
     async def close_manual_fetch(application):
         await manual_fetch.close()
 

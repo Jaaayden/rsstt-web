@@ -1,6 +1,10 @@
 // Only controlled business messages are translated here. Never render an
 // arbitrary server error, submitted value, filesystem path, or traceback.
 const messages = new Map([
+    ["推送保护参数超出范围。", ["推送保护参数超出范围。", "Delivery guard setting out of range."]],
+    ["无法执行补发。", ["无法执行补发，请刷新记录并检查原订阅。", "Cannot replay. Refresh and check the original subscription."]],
+    ["请确认操作。", ["请确认操作。", "Confirmation required."]],
+    ["推送保护需要启用通知和 Bark。请先配置 Bark，或先关闭推送保护。", ["推送保护需要启用通知和 Bark。请先配置 Bark，或先关闭推送保护。", "Delivery guard requires notifications and Bark. Configure Bark or disable the guard first."]],
     [
         "机器人当前没有连接 Telegram，无法补全名称。",
         ["机器人当前没有连接 Telegram，无法补全名称。", "The bot isn't connected to Telegram, so names can't be completed."],

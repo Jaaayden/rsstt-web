@@ -381,3 +381,36 @@ async def test_batch_interval_sets_each_subscription_and_can_clear_it(logged):
     await logged.client.post('/api/subscriptions/batch', json={'ids': ids, 'action': 'interval', 'interval': None}, headers=headers)
     await logged.sub.refresh_from_db()
     assert logged.sub.interval is None
+
+
+async def test_guard_blocks_once_and_resumes(logged, monkeypatch):
+    from src.management import notifications
+    engine = await notifications.Notifications(logged.store, offline=True).open()
+    monkeypatch.setattr(notifications, 'active', engine)
+    await engine.configure({'policy': {'enabled': True, 'guard_enabled': True, 'guard_limit': 2},
+                            'channels': {'bark': {'enabled': True, 'url': 'https://example.invalid/private'},
+                                         'bot': {'enabled': True}}})
+    entries = [FeedParserDict(guid=str(i), title=str(i), published='2001-01-01T00:00:00Z') for i in range(3)]
+    fetch = AsyncMock(return_value=response(logged.feed, entries))
+    monkeypatch.setattr(web, 'feed_get', fetch)
+    notify = AsyncMock()
+    monkeypatch.setattr(Notifier, 'notify_all', notify)
+    result = await completed(logged, await (await submit(logged)).json())
+    assert result['result']['push_status'] == 'guarded'
+    assert result['result']['guarded'] == 3
+    notify.assert_not_awaited()
+    jobs = await engine.history()
+    assert len(jobs) == 1 and jobs[0]['channel'] == 'bark'
+    title, body = await engine.compose(jobs[0])
+    assert '3' in title and 'Example' in body and 'private' not in body
+    assert (await logged.store.articles.history(logged.feed.id, logged.sub.user_id))['items'][0]['status'] == 'guarded'
+    fetch.return_value = response(logged.feed, [FeedParserDict(guid='next', title='New'), *entries])
+    manager = manual_fetch.ManualFetch(Service(logged.store, logged.gateway))
+    try:
+        job = await manager.submit(logged.sub.id, {'targets': None}, {'mode': 'updates', 'confirm': True})
+        await asyncio.gather(*tuple(manager.tasks.values()))
+        assert manager.get(job['id'])['result']['new_entries'] == 1
+        notify.assert_awaited_once()
+        assert len(await engine.history()) == 1
+    finally:
+        await manager.close()

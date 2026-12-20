@@ -287,3 +287,27 @@ async def test_atomic_event_rollback(context, monkeypatch):
     monkeypatch.setattr(e, 'enqueue', original)
     await e.safe_event('fetch', '1', 3)
     assert len(await e.history()) == 1
+
+
+async def test_guard_requires_bark_and_filters_old_items(context):
+    from src.management.service import Problem
+    e = await configured(context.store, offline=True)
+    now = datetime(2026, 1, 5, tzinfo=timezone.utc)
+    entries = [{'published': '2026-01-01T00:00:00Z'}, {'published': '2026-01-02T00:00:00Z'}, {}]
+    assert await e.protect(1, entries, now) == (entries, [])
+    for policy in ({'guard_enabled': True}, {'guard_limit': True}, {'guard_hours': 0}):
+        with pytest.raises(Problem):
+            await e.configure({'policy': policy})
+    await e.configure({'policy': {'guard_enabled': True},
+                       'channels': {'bark': {'enabled': True, 'url': 'https://example.invalid/private'}}})
+    with pytest.raises(Problem):
+        await e.configure({'channels': {'bark': None}})
+    old = [dict(guid=str(i), published='2026-01-01T23:59:59Z') for i in range(21)]
+    fresh = [dict(guid=str(100+i), published='2026-01-04T23:55:00Z') for i in range(100)]
+    other = [entries[1], {}, {'updated': '2020-01-01T00:00:00Z'}, {'published': 'invalid'}]
+    for fid, batch in enumerate((fresh, old[:20], old[:20] + fresh + other, other * 10), 10):
+        assert await e.protect(fid, batch, now) == (batch, [])
+    assert not await e.history()
+    mixed = old[:10] + fresh + old[10:] + other
+    assert await e.protect(1, mixed, now) == (fresh + other, old)
+    assert [job['channel'] for job in await e.history()] == ['bark']

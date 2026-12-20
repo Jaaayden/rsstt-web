@@ -28,6 +28,7 @@ const EN = {
     "fetch.failed": "Feed fetch failed.",
     "fetch.exception": "The fetch task raised an error before completing.",
     "fetch.timeout": "The fetch task timed out.",
+    "delivery.guarded": "Delivery guard blocked posts.",
     "fetch.updated": "Fetched; new posts found.",
     "fetch.unchanged": "Fetched; no new posts.",
     "fetch.not_modified": "Feed unchanged (cached).",
