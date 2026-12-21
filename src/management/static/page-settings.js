@@ -8,6 +8,7 @@ import {
     useRoute,
     Icon,
     Button,
+    Card,
     Field,
     Input,
     Textarea,
@@ -19,14 +20,13 @@ import {
     Notice,
     Badge,
     Modal,
-    ChatPicker,
     confirm,
-    Copy,
     SearchInput,
 } from "./ui.js";
 import { L, api, qs, num, dateTime, readRoute, setParams, toast, download, app, emit, prefetch } from "./core.js";
 
 import { GuardFields, GuardHistory } from "./guard.js";
+import { Tokens } from "./tokens.js";
 
 const SECTIONS = [
     ["general", "sliders", () => L("订阅规则", "Subscription rules")],
@@ -69,19 +69,6 @@ export function Settings() {
             <div class="stack"><${View} key=${section} /></div>
         </div>
     `;
-}
-
-function Card({ title, description, children, footer }) {
-    return html`<section class="card">
-        <div class="card-head">
-            <div>
-                <h2>${title}</h2>
-                ${description ? html`<div class="sub">${description}</div>` : null}
-            </div>
-        </div>
-        <div class="card-body">${children}</div>
-        ${footer ? html`<div class="drawer-foot" style="border-radius:0 0 var(--radius-lg) var(--radius-lg)">${footer}</div>` : null}
-    </section>`;
 }
 
 function SaveBar({ dirty, busy, onReset, onSave }) {
@@ -356,6 +343,7 @@ function Notifications() {
         cancelled: L("已取消", "Cancelled"),
     };
     const eventName = {
+        "token.expiring": L("API 令牌即将到期", "API token expiring"),
         "delivery.digest": L("推送保护汇总", "Guard digest"),
         "delivery.guarded": L("推送保护", "Delivery guard"),
         "fetch.failed": L("抓取连续失败", "Feed failing"),
@@ -1307,162 +1295,6 @@ function Backup() {
                     `}
         <//>
     `;
-}
-
-/* ---------- tokens ---------- */
-function Tokens() {
-    const { data, error, reload } = useAsync(() => api("/tokens"), []);
-    const [creating, setCreating] = useState(false);
-    if (error) return html`<${Notice} tone="error">${error.message}<//>`;
-    async function revoke(t) {
-        if (
-            !(await confirm({
-                title: L(`撤销“${t.name}”？`, `Revoke “${t.name}”?`),
-                body: L("使用这个令牌的程序会立即失去访问权限。", "Programs using this token lose access immediately."),
-                ok: L("撤销", "Revoke"),
-                danger: true,
-            }))
-        )
-            return;
-        await api(`/tokens/${t.id}`, { method: "DELETE" });
-        toast(L("已撤销", "Revoked"));
-        reload(true);
-    }
-    return html`
-        <${Card}
-            title=${L("API 访问令牌", "API tokens")}
-            description=${L(
-                "让 Agent、脚本或其他应用通过 API 管理订阅。令牌只能读写订阅，不能修改设置、角色或备份。",
-                "Let agents, scripts or other apps manage subscriptions through the API. Tokens can only read/write subscriptions — not settings, roles or backups.",
-            )}
-        >
-            <div class="row" style="margin-bottom:14px">
-                <${Button} kind="primary" icon="plus" onClick=${() => setCreating(true)}>${L("创建令牌", "Create token")}<//>
-                <a class="btn btn-ghost" href="/api/openapi.json" target="_blank" rel="noopener"
-                    >${L("API 文档（OpenAPI）", "API reference (OpenAPI)")}<${Icon} name="external"
-                /></a>
-            </div>
-            ${!data
-                ? html`<${Spinner} />`
-                : !data.items.length
-                  ? html`<${Empty} icon="key" title=${L("还没有令牌", "No tokens yet")} />`
-                  : html`<div class="panel">
-                        ${data.items.map(
-                            (t) =>
-                                html`<div class="list-row">
-                                    <span class="grow"
-                                        ><span class="title"
-                                            >${t.name}
-                                            <${Badge} tone=${t.permission === "write" ? "accent" : "neutral"}
-                                                >${t.permission === "write" ? L("读写", "Read & write") : L("只读", "Read only")}<//
-                                            ></span
-                                        >
-                                        <span class="meta"
-                                            >${t.targets
-                                                ? L(`${t.targets.length} 个会话`, `${t.targets.length} chats`)
-                                                : L("全部会话", "All chats")}
-                                            · ${L(`${dateTime(t.expires_at)} 到期`, `expires ${dateTime(t.expires_at)}`)}</span
-                                        ></span
-                                    >
-                                    <${Button} size="sm" kind="danger" onClick=${() => revoke(t)}>${L("撤销", "Revoke")}<//>
-                                </div>`,
-                        )}
-                    </div>`}
-        <//>
-        <${Card} title=${L("如何调用", "How to call")}>
-            <pre class="kv mono" style="display:block;white-space:pre-wrap;margin:0">
-${`curl -H "Authorization: Bearer <token>" ${location.origin}/api/subscriptions?size=20
-
-curl -X POST -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \\
-  -d '{"target":"-100…","urls":["https://example.com/feed.xml"]}' ${location.origin}/api/subscriptions`}</pre
-            >
-        <//>
-        ${creating ? html`<${CreateToken} onClose=${() => (setCreating(false), reload(true))} />` : null}
-    `;
-}
-
-function CreateToken({ onClose }) {
-    const [name, setName] = useState("");
-    const [permission, setPermission] = useState("read");
-    const [scope, setScope] = useState("all");
-    const [targets, setTargets] = useState([]);
-    const [days, setDays] = useState(90);
-    const [busy, setBusy] = useState(false);
-    const [secret, setSecret] = useState(null);
-    const [error, setError] = useState("");
-    async function create() {
-        setBusy(true);
-        setError("");
-        try {
-            const result = await api("/tokens", {
-                method: "POST",
-                body: { name, permission, days, ...(scope === "all" ? { all_targets: true } : { targets }) },
-            });
-            setSecret(result.token);
-        } catch (err) {
-            setError(err.message);
-        } finally {
-            setBusy(false);
-        }
-    }
-    if (secret)
-        return html`<${Modal}
-            title=${L("令牌已创建", "Token created")}
-            onClose=${onClose}
-            footer=${html`<${Button} kind="primary" onClick=${onClose}>${L("我已保存", "I've saved it")}<//>`}
-        >
-            <${Notice} tone="warn">${L("完整令牌只显示这一次，关闭后无法再查看。", "This is the only time the full token is shown.")}<//>
-            <div class="secret">${secret}</div>
-            <${Copy} text=${secret} label=${L("复制令牌", "Copy token")} />
-        <//>`;
-    return html`<${Modal}
-        title=${L("创建 API 令牌", "Create API token")}
-        onClose=${onClose}
-        footer=${html`<${Button} onClick=${onClose}>${L("取消", "Cancel")}<//
-            ><${Button} kind="primary" loading=${busy} disabled=${!name.trim() || (scope === "some" && !targets.length)} onClick=${create}
-                >${L("创建", "Create")}<//
-            >`}
-    >
-        <${Field}
-            label=${L("名称", "Name")}
-            hint=${L("用来区分是哪个程序在用，例如“FeedLantern”。", "To tell programs apart, e.g. “FeedLantern”.")}
-            ><${Input} value=${name} onInput=${setName} autofocus
-        /><//>
-        <${Field} label=${L("权限", "Permission")}>
-            <${Segmented}
-                value=${permission}
-                onChange=${setPermission}
-                options=${[
-                    ["read", L("只读", "Read only")],
-                    ["write", L("读写订阅", "Read & write")],
-                ]}
-            />
-        <//>
-        <${Field} label=${L("可访问的会话", "Chats")}>
-            <${Segmented}
-                value=${scope}
-                onChange=${setScope}
-                options=${[
-                    ["all", L("全部（含以后新增）", "All, incl. future")],
-                    ["some", L("指定会话", "Selected")],
-                ]}
-            />
-        <//>
-        ${scope === "some" ? html`<${ChatPicker} value=${targets} onChange=${setTargets} />` : null}
-        <${Field} label=${L("有效期", "Expires in")}>
-            <${Select}
-                value=${days}
-                onChange=${(v) => setDays(Number(v))}
-                options=${[
-                    [7, L("7 天", "7 days")],
-                    [30, L("30 天", "30 days")],
-                    [90, L("90 天", "90 days")],
-                    [365, L("1 年", "1 year")],
-                ]}
-            />
-        <//>
-        ${error ? html`<${Notice} tone="error">${error}<//>` : null}
-    <//>`;
 }
 
 /* ---------- account ---------- */

@@ -127,9 +127,9 @@ Read [backup and restore](docs/pr-06-backups.md) before restoring data. A logica
 
 ## Connect an Agent
 
-In **Settings → API access**, create a named token with read-only or subscription read/write permission, choose its destinations, and set its lifetime. The complete token is displayed once. It can be revoked immediately.
+In **Settings → API access**, create a named token with a permission preset or custom capabilities, choose its authorized chats and feeds, and set its expiry and optional reminder. Tokens can be edited, disabled, revoked or rotated. The complete secret is shown once at creation and rotation. Existing read/subscription read-write tokens keep their original contract.
 
-The API uses `Authorization: Bearer <token>`. The authenticated contract is available at `/api/openapi.json`; `/api/session` reports the token's scope. Subscription write access does not grant console administration, credential management, backup, or private interaction-history access.
+The API uses `Authorization: Bearer <token>`. The authenticated OpenAPI document at `/api/openapi.json` advertises installed operations and their permission requirements; `/api/session` reports the current token's capabilities, scopes and expiry. Account security, token administration, privilege elevation and backup restore require a web console administrator's browser session.
 
 The included CLI accepts a private token file, an environment variable, or standard input. For example, with a token stored in a file owned by you with mode `0600`:
 
@@ -137,10 +137,10 @@ The included CLI accepts a private token file, an environment variable, or stand
 .venv/bin/python -m src.management.agent_cli \
   --url http://127.0.0.1:8730 \
   --token-file /path/to/private/token-file \
-  /api/session
+  --permissions
 ```
 
-Writes print a local plan unless `--apply` is supplied; deletion and recipient replacement also require `--confirm-delete`. See [authentication and Agent access](docs/pr-01-auth-agent.md) for the full contract and examples.
+Use `--openapi` to fetch the installed API contract. Writes print a redacted local plan unless `--apply` is supplied; deletion and recipient replacement/removal also require `--confirm-delete`, and delivery or other high-impact operations require `--confirm-risk`. See [API & agents](website/en/guide/api.md) for permission details, lifecycle management and examples.
 
 ## Development and verification
 

@@ -9,11 +9,13 @@ from tortoise.expressions import Subquery
 from .. import db, web as upstream_web
 from ..command import inner
 from . import feed_options
+from .permissions import require
 from .service import Problem, integer, options
 
 
 async def source(service, ident, principal):
     ident = integer(ident, '来源 ID', 1, 2**31 - 1)
+    service.allowed_feed(principal, ident)
     if not await service.scope(db.Sub.filter(feed_id=ident), principal).exists():
         raise Problem('找不到来源，或授权不包含该来源。', 404)
     return await db.Feed.get(id=ident)
@@ -30,8 +32,11 @@ async def replace_recipients(service, feed, principal, values):
     mode, targets = values.get('mode'), values.get('targets')
     if mode not in ('append', 'replace') or not isinstance(targets, list) or len(targets) > 100:
         raise Problem('mode 必须为 append 或 replace；targets 最多 100 个会话。')
+    if mode == 'replace':
+        require(principal, 'recipients:replace')
+    service.allowed_feed(principal, feed.id)
     # Resolve and authorize every destination before any relation mutation.
-    users = {u.id: u for u in [await service.user(t, principal) for t in targets]}
+    users = {u.id: u for u in [await service.user(t, principal, recipient=True) for t in targets]}
     for user in users.values():
         if user.state == -1:
             raise Problem('该会话已被封禁，无法添加订阅。请先在会话设置中解除封禁，再重试。', 409, code='TARGET_BANNED')

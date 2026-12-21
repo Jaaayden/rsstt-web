@@ -342,7 +342,8 @@ class Monitor(Singleton):
 
     async def _do_monitor_a_feed(self, feed: db.Feed, now: datetime, *, force=False,
                                subscription_provider=None, result=None, request_headers=None,
-                               article_journal=None, article_source='scheduled', resolve_subscription=None):
+                               article_journal=None, article_source='scheduled', resolve_subscription=None,
+                               authorize_feed=None, resolve_deactivated_subscription=None):
         """
         Monitor the update of a feed.
 
@@ -360,6 +361,8 @@ class Monitor(Singleton):
             result.update(outcome='skipped', new_entries=0, push_status='not_started', affected_recipients=len(subs))
         if not subs:  # nobody has subbed it
             logger.warning(f'Feed {feed.id} ({feed.link}) has no active subscribers.')
+            if authorize_feed is not None:
+                await authorize_feed(feed.id)
             await inner.utils.update_interval(feed)
             stat.skipped()
             return
@@ -378,6 +381,8 @@ class Monitor(Singleton):
 
         from ..management import feed_options
         headers.update(request_headers if request_headers is not None else await feed_options.headers(feed.link))
+        if authorize_feed is not None:
+            await authorize_feed(feed.id)
         started = monotonic()
         try:
             wf = await web.feed_get(feed.link, headers=headers, verbose=False)
@@ -391,6 +396,9 @@ class Monitor(Singleton):
             raise
         duration_ms = round((monotonic() - started) * 1000)
         rss_d = wf.rss_d
+        # A manual token can expire, be disabled, or lose scope during the HTTP request.
+        if authorize_feed is not None:
+            await authorize_feed(feed.id)
 
         previous_errors = feed.error_count
         diagnostic_id = feed.id
@@ -429,7 +437,8 @@ class Monitor(Singleton):
                     logger.error(
                         f'Deactivated due to too many ({new_error_count}) errors (current: {wf.error}): {feed.link}'
                     )
-                    await Notifier(feed=feed, subs=subs, reason=wf.error).notify_all()
+                    if authorize_feed is None:
+                        await Notifier(feed=feed, subs=subs, reason=wf.error).notify_all()
                     stat.failed()
                     return
                 if new_error_count >= 10:  # too much error, defer next check
@@ -496,6 +505,12 @@ class Monitor(Singleton):
             _mark_diagnosed(error, diagnostic_id)
             raise
         finally:
+            if authorize_feed is not None:
+                await authorize_feed(feed.id)
+                if new_error_count == 0 and wf.url != feed.link:
+                    destination = await db.Feed.get_or_none(link=wf.url)
+                    if destination is not None:
+                        await authorize_feed(destination.id)
             if outcome and outcome != 'fetch.exception':
                 diagnostic_context['failures'] = new_error_count
             if new_next_check_time:
@@ -529,6 +544,13 @@ class Monitor(Singleton):
                 feed.next_check_time = new_next_check_time
                 feed_updated_fields.add('next_check_time')
 
+            if authorize_feed is not None:
+                await authorize_feed(feed.id)
+                if new_error_count == 0 and wf.url != feed.link:
+                    # Redirects can merge subscriptions into another existing feed.
+                    destination = await db.Feed.get_or_none(link=wf.url)
+                    if destination is not None:
+                        await authorize_feed(destination.id)
             try:
                 if new_error_count == 0 and wf.url != feed.link:
                     new_url_feed = await inner.sub.migrate_to_new_url(feed, wf.url)
@@ -553,6 +575,8 @@ class Monitor(Singleton):
                     # URL migration can replace the Feed object. Store the
                     # observed items under the same final ID used for delivery,
                     # including successful checks with no new entries.
+                    if authorize_feed is not None:
+                        await authorize_feed(feed.id)
                     await journal.capture(feed.id, rss_d.entries)
                     article_keys = {article_history.article_key(entry) for entry in islice(rss_d.entries, 20)}
             if outcome and previous_errors and not new_error_count and outcome_level == 'info':
@@ -560,6 +584,12 @@ class Monitor(Singleton):
                                          feed_id=diagnostic_id,
                                          context={**diagnostic_context, 'status': 'recovered',
                                                   'previous_failures': previous_errors})
+            if authorize_feed is not None and outcome == 'fetch.deactivation_requested':
+                # Keep deactivation in the authorized task, rather than queueing an
+                # unguarded state change and warning messages in the background.
+                await authorize_feed(feed.id)
+                await Notifier(feed=feed, subs=subs, reason=wf.error,
+                               resolve_subscription=resolve_deactivated_subscription)._deactivate_feed_and_notify_all()
 
         from ..management.metrics import record
         await record(fetched=len(updated_entries))
@@ -577,6 +607,8 @@ class Monitor(Singleton):
                             await journal.mark(feed.id, entry, target, 'failed',
                                 detail='会话已被暂停、封禁或退出，未提交推送。', source=article_source)
         from ..management import notifications
+        if authorize_feed is not None:
+            await authorize_feed(feed.id)
         if subs and notifications.active:
             updated_entries, blocked = await notifications.active.protect(feed.id, updated_entries, now, subs)
             if blocked and result is not None:
@@ -596,6 +628,8 @@ class Monitor(Singleton):
                                 article_keys=article_keys) if journal or article_journal is False else {}
         if resolve_subscription is not None:
             notifier_options['resolve_subscription'] = resolve_subscription
+        if authorize_feed is not None:
+            await authorize_feed(feed.id)
         await Notifier(feed=feed, subs=subs, entries=updated_entries, **notifier_options).notify_all()
         if result is not None:
             result.update(push_status='submitted' if subs else 'not_started', affected_recipients=len(subs))

@@ -1,9 +1,9 @@
-"""Operational history is available only to the browser administrator."""
+"""Operational history for administrators and authorized log readers."""
 import asyncio
 from aiohttp import web
 
 from .. import db
-from .diagnostics import text
+from .diagnostics import RecordScope, text
 from .service import Problem, integer
 
 
@@ -24,40 +24,35 @@ def install(routes, service, admin):
                 item['target_title'] = text(target['title'], 400) if target is not None else None
         return result
 
-    @routes.get('/api/diagnostics')
-    async def history(request):
+    async def records(request, *, runs=False):
         admin(request)
-        return web.json_response(await names(await journal.history(request.query)))
-
-    @routes.get('/api/feeds/{id}/diagnostics')
-    async def feed_history(request):
-        admin(request)
+        scope = await RecordScope.resolve(service, request['principal'])
+        read = journal.runs if runs else journal.history
+        if 'id' not in request.match_info:
+            return web.json_response(await names(await read(request.query, scope=scope)))
         feed_id = integer(request.match_info['id'], '订阅源 ID', 1, 2 ** 63 - 1)
+        scope.check_feed(feed_id)
         feed = await db.Feed.get_or_none(id=feed_id)
         if feed is None:
             raise Problem('订阅源不存在，可能已被删除。', 404)
         query = dict(request.query)
-        if 'feed_id' in query and query['feed_id'] != str(feed_id):
+        if not runs and 'feed_id' in query and query['feed_id'] != str(feed_id):
             raise Problem('日志筛选的订阅源与当前订阅源不一致。')
         query['feed_id'] = str(feed_id)
-        result = await names(await journal.history(query))
-        result['feed'] = dict(id=str(feed.id), title=feed.title, errors=feed.error_count, state=feed.state,
+        result = await names(await read(query, scope=scope))
+        title = text(feed.title, 400) if feed.title and request['principal']['kind'] == 'token' else feed.title
+        result['feed'] = dict(id=str(feed.id), title=title, errors=feed.error_count, state=feed.state,
                               next_check_time=feed.next_check_time.isoformat() if feed.next_check_time else None)
+        if runs:
+            result['feed']['interval'] = feed.interval
         return web.json_response(result)
+
+    @routes.get('/api/diagnostics')
+    @routes.get('/api/feeds/{id}/diagnostics')
+    async def history(request):
+        return await records(request)
 
     @routes.get('/api/fetch-runs')
-    async def runs(request):
-        admin(request)
-        return web.json_response(await names(await journal.runs(request.query)))
-
     @routes.get('/api/feeds/{id}/fetch-runs')
-    async def feed_runs(request):
-        admin(request)
-        feed_id = integer(request.match_info['id'], '订阅源 ID', 1, 2 ** 63 - 1)
-        feed = await db.Feed.get_or_none(id=feed_id)
-        if feed is None:
-            raise Problem('订阅源不存在，可能已被删除。', 404)
-        result = await names(await journal.runs({**request.query, 'feed_id': str(feed_id)}))
-        result['feed'] = dict(id=str(feed.id), title=feed.title, errors=feed.error_count, state=feed.state,
-                              interval=feed.interval, next_check_time=feed.next_check_time.isoformat() if feed.next_check_time else None)
-        return web.json_response(result)
+    async def runs(request):
+        return await records(request, runs=True)

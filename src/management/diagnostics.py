@@ -6,7 +6,9 @@ import json
 import logging
 import re
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Collection, Optional
 from urllib.parse import urlsplit
 
 LOGGER = logging.getLogger('RSStT.management.diagnostics')
@@ -74,6 +76,38 @@ def text(value, limit=2000):
 def ident(value):
     result = str(value) if value is not None else ''
     return result if _IDENT.fullmatch(result) and -(2 ** 63) <= int(result) < 2 ** 63 else None
+
+
+def in_scope(column, ids, args):
+    """Bind IDs for a console SQLite query. None is unrestricted, an empty set matches nothing."""
+    if ids is None:
+        return '1'
+    if not ids:
+        return '0'
+    args.extend(ids)
+    return f"{column} IN ({','.join('?' * len(ids))})"
+
+
+@dataclass(frozen=True)
+class RecordScope:
+    """Project the bot's subscription scope into the separate console history database."""
+    feeds: Optional[Collection[int]] = None
+    targets: Optional[Collection[str]] = None
+    allow_target_only: bool = False
+
+    @classmethod
+    async def resolve(cls, service, principal):
+        from .. import db
+        feeds, targets = principal.get('feeds'), principal['targets']
+        if targets is None:
+            return cls(feeds)
+        visible = await service.scope(db.Sub.all(), principal).distinct().values_list('feed_id', flat=True)
+        return cls(visible, targets, allow_target_only=feeds is None)
+
+    def check_feed(self, feed_id):
+        if self.feeds is not None and int(feed_id) not in self.feeds:
+            from .permissions import deny_scope
+            deny_scope()
 
 
 def _context(values):
@@ -399,7 +433,7 @@ class Journal:
                              '(SELECT id FROM fetch_runs WHERE feed_id=? ORDER BY id DESC LIMIT ?)',
                              (feed, feed, self.run_rows))
 
-    async def runs(self, query):
+    async def runs(self, query, *, scope=RecordScope()):
         from .service import Problem, integer
         if set(query) - {'feed_id', 'status', 'page', 'size'}:
             raise Problem('日志筛选字段无效。')
@@ -409,8 +443,11 @@ class Journal:
         if query.get('feed_id'):
             if ident(query['feed_id']) is None:
                 raise Problem('日志关联 ID 无效。')
+            scope.check_feed(query['feed_id'])
             clauses.append('feed_id=?')
             args.append(str(query['feed_id']))
+        elif scope.feeds is not None:
+            clauses.append(in_scope('feed_id', scope.feeds, args))
         status = query.get('status')
         if status:
             groups = {'ok': ('updated', 'unchanged', 'not_modified', 'empty'), 'failed': ('failed', 'exception'),
@@ -434,7 +471,7 @@ class Journal:
         return dict(items=rows, total=total, page=page, size=size, retention={**RUN_RETENTION, 'per_feed': self.run_rows},
                     started_at=settings.get('diagnostics_started_at'))
 
-    async def history(self, query):
+    async def history(self, query, *, scope=RecordScope()):
         from .service import Problem, integer
         allowed = {'category', 'level', 'feed_id', 'target_id', 'page', 'size'}
         if set(query) - allowed:
@@ -454,8 +491,22 @@ class Journal:
             if value:
                 if ident(value) is None:
                     raise Problem('日志关联 ID 无效。')
+                if key == 'feed_id':
+                    scope.check_feed(value)
+                elif scope.targets is not None and str(value) not in scope.targets:
+                    from .permissions import deny_scope
+                    deny_scope()
                 clauses.append(key + '=?')
                 args.append(str(value))
+        if scope.feeds is not None and not query.get('feed_id'):
+            feeds = in_scope('feed_id', scope.feeds, args)
+            # A chat-only event is visible only if there is no explicit feed restriction.
+            if scope.allow_target_only:
+                feeds = f'({feeds} OR (feed_id IS NULL AND target_id IS NOT NULL))'
+            clauses.append(feeds)
+        if scope.targets is not None and not query.get('target_id'):
+            targets = in_scope('target_id', scope.targets, args)
+            clauses.append(f'(target_id IS NULL OR {targets})')
         await self.flush()
         cutoff = (datetime.now(timezone.utc) - timedelta(days=RETENTION['days'])).isoformat()
         clauses.append('at>=?')

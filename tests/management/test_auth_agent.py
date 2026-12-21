@@ -185,7 +185,8 @@ async def test_optional_route_contract_permissions_and_cli_put(context, aiohttp_
     calls = []
 
     async def contract_endpoint(request):
-        return web.json_response(openapi(request.app.router))
+        # This fixture issues only legacy read/write tokens.
+        return web.json_response(openapi(request.app.router, legacy=True))
 
     app.router.add_get('/api/openapi.json', contract_endpoint)
 
@@ -203,7 +204,7 @@ async def test_optional_route_contract_permissions_and_cli_put(context, aiohttp_
     app.router.add_get('/api/feeds/{id}/recipients', recipients)
     app.router.add_put('/api/feeds/{id}/recipients', recipients)
     app.router.add_get('/api/subscriptions/opml', xml)
-    # An installed privileged route must remain excluded and denied.
+    # An installed privileged route must remain excluded and denied for legacy tokens.
     privileged = [('GET', '/api/feeds/{id}/fetch-options'), ('GET', '/api/statistics'),
                   ('POST', '/api/backups/export'), ('PATCH', '/api/users/{id}'), ('GET', '/api/notifications/settings')]
     for method, route in privileged:

@@ -125,10 +125,13 @@ const messages = new Map([
     [
         "连接授权不允许访问此操作。",
         [
-            "当前连接授权不允许执行此操作。请检查授权权限；管理功能需要网页登录管理员。",
-            "This connection cannot perform this action. Check its permissions. Administrative actions require an administrator signed in to the console.",
+            "当前连接授权不允许执行此操作。请检查令牌权限。部分操作需要网页登录管理员。",
+            "This connection cannot perform this action. Check its token permissions. Some operations require a signed-in console administrator.",
         ],
     ],
+    ["此操作超出令牌授权范围。", ["此操作超出令牌授权的会话或订阅源范围。", "This action is outside the token's authorized chat or feed scope."]],
+    ["连接授权不包含这个订阅源。", ["当前令牌未获准访问该订阅源。", "The current token is not allowed to access this feed."]],
+    ["API 令牌不能导出敏感备份组件。", ["API 令牌不能导出敏感备份组件。请取消对应备份选项。", "API tokens cannot export sensitive backup components. Clear the relevant backup options."]],
     [
         "这个连接授权只有读取权限。",
         [
@@ -441,6 +444,37 @@ const messages = new Map([
             "No authorized chats were selected. Select at least one chat or explicitly allow all chats.",
         ],
     ],
+    ["请提供有效的令牌设置。", ["请提供有效的令牌设置。", "Enter valid token settings."]],
+    ["令牌名称应为 1–80 个字符。", ["令牌名称应为 1–80 个字符。", "The token name must contain 1–80 characters."]],
+    ["令牌描述最多 500 个字符。", ["令牌描述最多 500 个字符。", "The token description may contain up to 500 characters."]],
+    [
+        "启用状态应为布尔值，提醒天数应为 0–30 的整数。",
+        ["请检查启用状态及提醒天数（0–30 天）。", "Check the enabled state and the reminder interval (0–30 days)."],
+    ],
+    [
+        "请设置未来一年内的到期时间，或仅提供有效天数。",
+        ["请选择未来一年内的到期时间，或指定有效天数。", "Choose an expiry within the next year or specify the number of days."],
+    ],
+    [
+        "全部会话开关与指定的会话范围不一致。",
+        ["请选择全部会话或指定会话范围。", "Choose either all chats or selected chats."],
+    ],
+    ["请指定 1–100 个会话。", ["请选择 1–100 个会话。", "Select 1–100 chats."]],
+    ["请指定 1–100 个有效的订阅源 ID。", ["请选择 1–100 个有效的订阅源。", "Select 1–100 valid feeds."]],
+    ["找不到指定的订阅源。", ["找不到指定的订阅源，请检查源 ID 或重新选择。", "The selected feed was not found. Check the feed ID or choose another feed."]],
+    ["不能同时指定兼容权限与细粒度权限。", ["请选择兼容权限或细粒度权限。", "Choose either legacy or fine-grained permissions."]],
+    ["请选择有效的 API 权限。", ["请至少选择一项有效的 API 权限。", "Select at least one valid API permission."]],
+    [
+        "请选择有效的 API 权限。限制订阅源时需要细粒度权限。",
+        ["限制订阅源需要使用细粒度权限，请调整功能权限。", "Choose fine-grained permissions when restricting the feed scope."],
+    ],
+    ["找不到这个令牌。", ["该令牌已不存在，请刷新列表。", "The token no longer exists. Refresh the list."]],
+    [
+        "最多保留 100 个未过期的令牌。",
+        ["未过期的令牌已达 100 个上限。请撤销闲置令牌后重试。", "The limit of 100 unexpired tokens has been reached. Revoke an unused token and try again."],
+    ],
+    ["旧令牌宽限期应为 0、3600 或 86400 秒。", ["旧令牌宽限期应为立即失效、1 小时或 24 小时。", "Choose immediate expiry, a 1-hour grace period or a 24-hour grace period."]],
+    ["只能轮换已启用且未过期的令牌。", ["令牌必须已启用且未过期才能轮换。", "A token must be enabled and unexpired to rotate it."]],
     [
         "最多保留 100 个有效连接授权。",
         [
@@ -1021,6 +1055,12 @@ export function businessError(data, locale) {
     const index = locale === "en" ? 1 : 0;
     const known = messages.get(message);
     if (known) return known[index];
+    if (data.code === "INSUFFICIENT_PERMISSION" && typeof data.required_permission === "string"
+        && /^[a-z]{1,24}:[a-z]{1,24}$/.test(data.required_permission)) {
+        return index
+            ? `The token requires ${data.required_permission}. Check its API permissions.`
+            : `令牌缺少 ${data.required_permission} 权限，请检查 API 访问权限。`;
+    }
     // Interpolate only trusted field identifiers and bounded numeric strings.
     // Unknown identifiers and arbitrary detail deliberately fall back to null.
     let match = /^(.{1,64})必须是整数。$/.exec(message);

@@ -22,7 +22,7 @@ def install(routes, service, database_url, admin, body):
 
     def authorize(request):
         admin(request)
-        if request['principal']['kind'] != 'session':
+        if request['principal']['kind'] != 'session' and not request.get('agent_authorized'):
             raise Problem('备份包含全实例数据，仅允许网页登录管理员操作。', 403)
 
     def locations():
@@ -78,7 +78,7 @@ def install(routes, service, database_url, admin, body):
         authorize(request)
         return web.json_response({'format_version': 1, 'max_bytes': backups.MAX_BYTES,
                                   'sqlite': database_url.startswith('sqlite:'),
-                                  'restore_supported': database_url.startswith('sqlite:') and os.name != 'nt',
+                                  'restore_supported': not request.get('agent_authorized') and database_url.startswith('sqlite:') and os.name != 'nt',
                                   'mode': 'apply_on_restart', 'components': await components(),
                                   'restore': restore_status(),
                                   'never_included': ['web_sessions', 'bot_token', 'telethon_session', 'deployment_environment']})
@@ -89,6 +89,8 @@ def install(routes, service, database_url, admin, body):
         values = await body(request)
         try:
             selected = backups.flags(values)
+            if request.get('agent_authorized') and any(selected.values()):
+                raise Problem('API 令牌不能导出敏感备份组件。', 403, code='SCOPE_DENIED')
             main, console = locations()
         except backups.BackupError as error:
             raise Problem(str(error), 400) from None

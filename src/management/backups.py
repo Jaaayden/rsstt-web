@@ -8,6 +8,7 @@ import argparse
 import base64
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -24,7 +25,7 @@ MAIN_TABLES = ('user', 'feed', 'sub', 'option')
 # BOTH export and restore. Unknown tables/keys are never implicitly included.
 COMPONENTS = {
     'data': ('targets', 'metrics', 'activity'),
-    'agent_tokens': ('credentials',),
+    'agent_tokens': ('credentials', 'token_meta'),
     'admin_credentials': ('console_admin',),
     'runtime_config': (),
     'notification_secrets': ('notify_config',),
@@ -107,10 +108,11 @@ def tables(options, extensions=()):
     result = [('main', name) for name in MAIN_TABLES] + [('console', 'meta')]
     for group, names in COMPONENTS.items():
         if group == 'data' or options.get(group):
-            result.extend(('console', name) for name in names)
-    if set(extensions) - set(EXTENSION_DATA):
+            # Backups from before the lifecycle schema contain credentials only.
+            result.extend(('console', name) for name in names if name != 'token_meta' or name in extensions)
+    if set(extensions) - set(EXTENSION_DATA) - {'token_meta'}:
         raise BackupError('未知扩展数据。')
-    result.extend(('console', name) for name in extensions)
+    result.extend(('console', name) for name in extensions if name != 'token_meta')
     return result
 
 
@@ -149,6 +151,8 @@ def columns(connection, schema, table):
 def where(table):
     if table == 'credentials':
         return " WHERE kind='token'", ()
+    if table == 'token_meta':
+        return " WHERE id IN (SELECT id FROM console.credentials WHERE kind='token')", ()
     if table == 'meta':
         return ' WHERE key IN (' + ','.join('?' for _ in META_KEYS) + ')', META_KEYS
     return '', ()
@@ -159,6 +163,11 @@ def capture(connection, options, console=None):
     budget = 0
     existing = {row[0] for row in connection.execute("SELECT name FROM console.sqlite_master WHERE type='table'")}
     extensions = [name for name in EXTENSION_DATA if name in existing]
+    if options['agent_tokens']:
+        if 'token_meta' in existing:
+            extensions.append('token_meta')
+        elif connection.execute("SELECT 1 FROM console.meta WHERE key='token_meta_initialized'").fetchone():
+            raise BackupError('令牌授权数据缺失。')
     for schema, table in tables(options, extensions):
         cols = columns(connection, schema, table)
         clause, args = where(table)
@@ -169,11 +178,16 @@ def capture(connection, options, console=None):
                 if not row[cols.index('rules')]:
                     continue
                 row[cols.index('until_at')] = 0
+            if table == 'token_meta':
+                # A restore must never revive a secret from a previous rotation.
+                row[cols.index('previous_hash')] = row[cols.index('rotating_until')] = None
             budget += len(encode(row))
             if budget > MAX_BYTES - 4096 or len(rows) >= 100000:
                 raise BackupError('备份超出大小或单表 100000 行限制。')
             rows.append(row)
         data[f'{schema}.{table}'] = {'columns': cols, 'rows': rows}
+    if options['agent_tokens']:
+        validate_token_records(data)
     if options['runtime_config']:
         data['runtime.config'] = backup_runtime.export(Path(console).parent)
     payload = encode(data)
@@ -182,7 +196,8 @@ def capture(connection, options, console=None):
     manifest = {'format': 'rsstt-logical-backup', 'version': 1, 'database': 'sqlite',
                 'created_at': datetime.now(timezone.utc).isoformat(),
                 'included': options, 'extensions': extensions, 'sha256': hashlib.sha256(payload).hexdigest(),
-                'excluded': ['web_sessions', 'bot_token', 'telethon_session', 'deployment_environment', 'notify_jobs', 'recent_articles'],
+                'excluded': ['web_sessions', 'bot_token', 'telethon_session', 'deployment_environment', 'notify_jobs',
+                             'recent_articles', 'token_events', 'previous_token_hashes'],
                 'consistency': 'single SQLite transaction across main and console'}
     return encode({'manifest': manifest, 'data': data})
 
@@ -222,7 +237,11 @@ def unpack(raw):
             raise ValueError()
         datetime.fromisoformat(manifest['created_at'])
         options = flags(manifest['included'])
-        expected = {f'{s}.{t}' for s, t in tables(options, manifest.get('extensions', []))} | ({'runtime.config'} if options['runtime_config'] else set())
+        extensions = manifest.get('extensions', [])
+        if (not isinstance(extensions, list) or len(set(extensions)) != len(extensions)
+                or 'token_meta' in extensions and not options['agent_tokens']):
+            raise ValueError()
+        expected = {f'{s}.{t}' for s, t in tables(options, extensions)} | ({'runtime.config'} if options['runtime_config'] else set())
         if set(data) != expected:
             raise ValueError()
         if hashlib.sha256(encode(data)).hexdigest() != manifest['sha256']:
@@ -249,6 +268,83 @@ def unpack(raw):
         return package
     except (ValueError, TypeError, KeyError, RecursionError, OverflowError) as error:
         raise BackupError('备份格式、版本、组件或完整性校验失败。') from error
+
+
+def validate_token_records(data):
+    """Validate exact grants, including a one-to-one policy row for modern backups.
+
+    Importing the capability registry here is safe during offline/early startup.
+    Do not normalize grants or infer missing policy for a custom token.
+    """
+    from .permissions import CAPABILITIES
+
+    def timestamp(value):
+        # Python's supported UTC datetime range, for expiry and reminder notices.
+        return type(value) in (int, float) and 0 <= value <= 253402300799
+
+    try:
+        item = data['console.credentials']
+        grants = {}
+        for row in item['rows']:
+            values = dict(zip(item['columns'], row))
+            if values['kind'] != 'token' or values['permission'] not in ('read', 'write', 'custom'):
+                raise ValueError()
+            ident = values['id']
+            if (not re.fullmatch(r'[0-9a-f]{16}', ident) or ident in grants
+                    or not re.fullmatch(r'[0-9a-f]{64}', values['hash'])
+                    or not 1 <= len(values['name'].strip()) <= 80
+                    or not timestamp(values['created_at']) or not timestamp(values['expires_at'])):
+                raise ValueError()
+            scope = json.loads(values['targets'])
+            if scope is not None and (not isinstance(scope, list) or len(scope) > 100
+                    or any(not isinstance(v, str) or not re.fullmatch(r'-?[0-9]{1,16}', v)
+                           or not -(2**53 - 1) <= int(v) <= 2**53 - 1 or str(int(v)) != v for v in scope)):
+                raise ValueError()
+            grants[ident] = values
+
+        item = data.get('console.token_meta')
+        if item is None:
+            if any(v['permission'] == 'custom' for v in grants.values()):
+                raise BackupError('细粒度令牌缺少授权数据。')
+            return
+
+        seen = set()
+        for row in item['rows']:
+            values = dict(zip(item['columns'], row))
+            ident = values['id']
+            if ident in seen or ident not in grants:
+                raise ValueError()
+            seen.add(ident)
+            capabilities = None if values['capabilities'] is None else json.loads(values['capabilities'])
+            feeds = None if values['feeds'] is None else json.loads(values['feeds'])
+            if grants[ident]['permission'] == 'custom':
+                if (not isinstance(capabilities, list) or not 1 <= len(capabilities) <= len(CAPABILITIES)
+                        or any(not isinstance(c, str) or c not in CAPABILITIES for c in capabilities)
+                        or len(capabilities) != len(set(capabilities))):
+                    raise ValueError()
+                if feeds is not None and (not isinstance(feeds, list) or not 1 <= len(feeds) <= 100
+                        or any(type(i) is not int or not 1 <= i < 2**31 for i in feeds)):
+                    raise ValueError()
+            elif capabilities is not None or feeds is not None:
+                raise ValueError()
+            if (len(values['description']) > 500 or values['enabled'] not in (0, 1)
+                    or not 0 <= values['remind_days'] <= 30 or values['request_count'] < 0):
+                raise ValueError()
+            if any(values[key] is not None and not timestamp(values[key])
+                   for key in ('reminded_for', 'last_used_at', 'rotating_until')):
+                raise ValueError()
+            if values['last_ip'] is not None:
+                ipaddress.ip_address(values['last_ip'])
+            previous, until = values['previous_hash'], values['rotating_until']
+            if ((previous is None) != (until is None) or previous is not None
+                    and (not re.fullmatch(r'[0-9a-f]{64}', previous) or until > grants[ident]['expires_at'])):
+                raise ValueError()
+        if seen != grants.keys():
+            raise BackupError('连接令牌缺少对应的授权数据。')
+    except BackupError:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
+        raise BackupError('连接令牌授权或生命周期数据无效。') from error
 
 
 def apply_rows(connection, package, options):
@@ -295,12 +391,6 @@ def apply_rows(connection, package, options):
                 if 'TIMESTAMP' in declared or 'DATETIME' in declared:
                     datetime.fromisoformat(value)
             values = dict(zip(cols, row))
-            if table == 'credentials':
-                if values.get('kind') != 'token' or values.get('permission') not in ('read', 'write'):
-                    raise BackupError('备份仅允许普通 read/write 连接令牌，不能导入管理员令牌或网页登录会话。')
-                scope = json.loads(values['targets'])
-                if scope is not None and (not isinstance(scope, list) or any(not isinstance(v, str) or not re.fullmatch(r'-?[0-9]+', v) for v in scope)):
-                    raise BackupError('连接令牌会话范围无效。')
             if table == 'guard_feed':
                 from .delivery_guard import encode_rules, Problem
                 try:
@@ -330,6 +420,8 @@ def apply_rows(connection, package, options):
             if table in ('metrics', 'metrics_hourly'):
                 if any(values[k] < 0 for k in ('fetched', 'delivered', 'failed')):
                     raise BackupError('统计计数不能为负数。')
+    if included.get('agent_tokens'):
+        validate_token_records(package['data'])
     # Defer FK validation so parent/child tables can be replaced together.
     connection.execute('PRAGMA defer_foreign_keys=ON')
     for schema, table in reversed(selected):
@@ -342,7 +434,15 @@ def apply_rows(connection, package, options):
         decoded = [[base64.b64decode(v['blob'], validate=True) if isinstance(v, dict) else v for v in row] for row in item['rows']]
         if table == 'diagnostic_events':
             decoded = diagnostic_rows
+        if table == 'token_meta':
+            for row in decoded:
+                row[item['columns'].index('previous_hash')] = row[item['columns'].index('rotating_until')] = None
         connection.executemany(f'INSERT INTO {schema}.{ident(table)} ({cols}) VALUES ({placeholders})', decoded)
+    if options.get('agent_tokens') and 'console.token_meta' not in package['data'] and connection.execute(
+            "SELECT 1 FROM console.sqlite_master WHERE type='table' AND name='token_meta'").fetchone():
+        # Legacy read/write grants had no metadata. Their original permissions and
+        # scopes stay in credentials; only the missing lifecycle defaults are added.
+        connection.execute("INSERT INTO console.token_meta(id) SELECT id FROM console.credentials WHERE kind='token'")
     if 'chat_events' not in package['manifest'].get('extensions', []) and connection.execute(
             "SELECT 1 FROM console.sqlite_master WHERE type='table' AND name='chat_events'").fetchone():
         connection.execute('DELETE FROM console.chat_events')

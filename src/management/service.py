@@ -124,18 +124,37 @@ class Service:
 
     @staticmethod
     def scope(query, principal, field='user_id'):
-        targets = principal['targets']
-        return query if targets is None else query.filter(**{f'{field}__in': list(map(int, targets))})
+        """Filter subscriptions, or their chats (field='id'), before counting or paging."""
+        targets, feeds = principal['targets'], principal.get('feeds')
+        if targets is not None:
+            query = query.filter(**{f'{field}__in': list(map(int, targets))})
+        if feeds is not None:
+            if field == 'id':
+                query = query.filter(id__in=Subquery(db.Sub.filter(feed_id__in=feeds).values('user_id')))
+            else:
+                query = query.filter(feed_id__in=feeds)
+        return query
 
     @staticmethod
     def allowed(principal, ident):
         if principal['targets'] is not None and str(ident) not in principal['targets']:
-            raise Problem('连接授权不包含这个会话。', 403)
+            raise Problem('连接授权不包含这个会话。', 403,
+                          code='SCOPE_DENIED' if principal.get('capabilities') is not None else None)
 
-    async def user(self, ident, principal):
+    @staticmethod
+    def allowed_feed(principal, ident):
+        if principal.get('feeds') is not None and ident not in principal['feeds']:
+            raise Problem('连接授权不包含这个订阅源。', 403, code='SCOPE_DENIED')
+
+    async def user(self, ident, principal, *, recipient=False):
         ident = chat_id(ident)
         self.allowed(principal, ident)
-        user = await db.User.get_or_none(id=ident)
+        # An authorized destination can receive its first subscription to an authorized
+        # feed. Other chat lookups must match an existing subscription in this scope.
+        qs = db.User.filter(id=ident)
+        if not recipient and principal.get('feeds') is not None:
+            qs = self.scope(qs, principal, 'id')
+        user = await qs.first()
         if not user:
             raise Problem('找不到这个会话。', 404)
         return user
@@ -146,12 +165,20 @@ class Service:
             raise Problem('找不到订阅，或连接授权不包含该订阅。', 404)
         return sub
 
-    async def target_data(self, users):
+    async def target_data(self, users, principal=None):
         ids = [u.id for u in users]
         metadata = await self.store.target_map(ids)
-        counts = {str(r['user_id']): r['n'] for r in await db.Sub.filter(user_id__in=ids).group_by('user_id').annotate(n=Count('id')).values('user_id', 'n')}
-        active = {str(r['user_id']): r['n'] for r in await db.Sub.filter(user_id__in=ids, state=1, feed__state=1).group_by('user_id').annotate(n=Count('id')).values('user_id', 'n')}
-        attention = {str(r['user_id']): r['n'] for r in await db.Sub.filter(user_id__in=ids, state=1, feed__error_count__gte=await self.threshold()).group_by('user_id').annotate(n=Count('id')).values('user_id', 'n')}
+        subs = db.Sub.filter(user_id__in=ids)
+        if principal is not None:
+            subs = self.scope(subs, principal)
+
+        async def count(**filters):
+            rows = await subs.filter(**filters).group_by('user_id').annotate(n=Count('id')).values('user_id', 'n')
+            return {str(r['user_id']): r['n'] for r in rows}
+
+        counts = await count()
+        active = await count(state=1, feed__state=1)
+        attention = await count(state=1, feed__error_count__gte=await self.threshold())
         return [dict(id=str(u.id), title=display_title(metadata.get(str(u.id)), u.id)[0],
                      named=display_title(metadata.get(str(u.id)), u.id)[1],
                      kind=metadata.get(str(u.id), {}).get('kind', kind(u)),
@@ -185,7 +212,7 @@ class Service:
         elif visibility != 'all':
             qs = qs.exclude(state=-1)
         if visibility in ('active', 'inactive'):
-            enabled = Subquery(db.Sub.filter(state=1, feed__state=1).values('user_id'))
+            enabled = Subquery(self.scope(db.Sub.filter(state=1, feed__state=1), principal).values('user_id'))
             qs = qs.filter(id__in=enabled) if visibility == 'active' else qs.exclude(id__in=enabled)
         search = query.get('q', '').strip()[:200]
         if search:
@@ -210,7 +237,7 @@ class Service:
             qs = qs.filter(id__gt=0)
         page, size = self.pagination(query)
         return {'total': await qs.count(), 'page': page, 'size': size,
-                'items': await self.target_data(await qs.order_by('-created_at', 'id').offset((page - 1) * size).limit(size))}
+                'items': await self.target_data(await qs.order_by('-created_at', 'id').offset((page - 1) * size).limit(size), principal)}
 
     @staticmethod
     def pagination(query):
@@ -254,14 +281,22 @@ class Service:
         await self.store.target(**{k: data[k] for k in ('title', 'username', 'kind', 'membership')}, ident=user.id)
         # Telegram entity type is metadata, not an account permission change.
         # Keep explicit guest/user/banned states intact, including add() refreshes.
-        return (await self.target_data([user]))[0]
+        return (await self.target_data([user], principal))[0]
 
     async def register(self, ident, principal):
         ident = chat_id(ident)
+        self.allowed(principal, ident)
         data = await self.gateway.inspect(ident)
         user, _ = await db.User.get_or_create(id=ident, defaults={'state': 50 if data['kind'] == 'channel' else 51 if data['kind'] == 'group' else 1})
         await self.store.target(ident, data['title'], data['username'], data['kind'], data['membership'])
-        return (await self.target_data([user]))[0]
+        return (await self.target_data([user], principal))[0]
+
+    async def check_recipient(self, ident, principal):
+        # Subscription writes need a delivery check, not a mutation of shared chat metadata.
+        if principal.get('capabilities') is not None:
+            await self.gateway.inspect(ident)
+        else:
+            await self.refresh(ident, principal)
 
     async def add(self, ident, urls, principal, proxy=None):
         user = await self.user(ident, principal)
@@ -270,7 +305,7 @@ class Service:
         if not isinstance(urls, list) or not 1 <= len(urls) <= 100:
             raise Problem('每次可添加 1–100 个订阅地址。')
         urls = list(dict.fromkeys(feed_url(url) for url in urls))
-        await self.refresh(user.id, principal)
+        await self.check_recipient(user.id, principal)
         results = []
         fresh = []
         for url in urls:
@@ -299,7 +334,8 @@ class Service:
                 fresh.append(result['sub'].id)
             results.append({'url': url, 'status': 'created', 'id': result['sub'].id} if result['sub'] else
                            {'url': url, 'status': 'failed', 'message': str(result['msg'] or '无法读取订阅源。')})
-        if fresh and self.new_feed_check:
+        caps = principal.get('capabilities')
+        if fresh and self.new_feed_check and (caps is None or ('fetch:run' in caps and principal.get('targets') is None)):
             # The read above only validated the address. Run a real check now so the log and recent articles are filled.
             self.new_feed_check(fresh, principal)
         return {'results': results}
@@ -368,7 +404,7 @@ class Service:
         if values.get('state') == 1:
             if sub.user.state == -1:
                 raise Problem(BANNED_RESUME_MESSAGE, 409, code='TARGET_BANNED')
-            await self.refresh(sub.user_id, principal)
+            await self.check_recipient(sub.user_id, principal)
         await self.patch(sub, values)
 
     async def delete(self, sub):
@@ -384,7 +420,11 @@ class Service:
         meta = (await self.store.target_map([user.id])).get(str(user.id), {})
         await self.store.target(user.id, meta.get('title', str(user.id)), meta.get('username'), meta.get('kind', kind(user)), 'left')
 
-    async def export(self, user):
+    async def export(self, user, principal):
+        self.allowed(principal, user.id)
+        if principal.get('feeds') is not None:
+            from .subscriptions import export_filtered
+            return await export_filtered(self, principal, {'target': str(user.id)})
         return await inner.sub.export_opml(user.id) or b'<?xml version="1.0" encoding="UTF-8"?><opml version="2.0"><head><title>RSStT</title></head><body/></opml>'
 
     @staticmethod

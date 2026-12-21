@@ -23,7 +23,8 @@ from .statistics import usage
 from .service import Problem, Service, chat_id, integer
 from .store import Store
 from .auth import Auth, revoke_browser_sessions
-from .agent_contract import authorize_agent, openapi
+from .agent_contract import openapi
+from . import permissions, tokens
 
 LOGGER = logging.getLogger('RSStT.management')
 STATIC = Path(__file__).parent / 'static'
@@ -51,6 +52,12 @@ def is_admin(request):
 def admin(request):
     if not is_admin(request):
         raise Problem('此操作需要管理台管理员权限。', 403)
+
+
+def delegated(request):
+    """Only the boundary can mark a matched agent route as authorized."""
+    if not request.get('agent_authorized'):
+        admin(request)
 
 
 async def create_app(store, password, origin, gateway=None, demo=False, snapshot=None):
@@ -93,7 +100,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
             current[key] = bool(getattr(env, 'RUNTIME_CONFIG_ENVIRONMENT', {}).get(key))
         return current
 
-    def describe_runtime():
+    def describe_runtime(request):
         result = runtime.describe()
         current = running_values()
         for row in result['items']:
@@ -101,7 +108,10 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
                 row['current'] = current[row['key']]
             row['current_source'] = ('web' if row['key'] in runtime.applied else
                                      'deployment' if row['deployment_set'] else 'default')
+        if request.get('agent_authorized'):
+            result['items'] = [row for row in result['items'] if row['key'] in permissions.RUNTIME_KEYS]
         return result
+
     auth = await Auth.load(store, password, "preview-admin" if demo else "admin")
     # Re-authenticate after restart/password rotation; integration tokens persist.
     await revoke_browser_sessions(store)
@@ -127,6 +137,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @web.middleware
     async def boundary(request, handler):
+        code = None
         try:
             if request.path.startswith('/api/'):
                 if request.path not in ('/api/login', '/api/public'):
@@ -137,9 +148,12 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
                         raise Problem('请先登录管理台。', 401)
                     request['principal'] = principal
                     if bearer:
-                        authorize_agent(request, principal)
+                        permissions.authorize_agent(request, principal)
+                        if principal.get('capabilities') is not None:
+                            await permissions.authorize_action(request, principal, body)
+                            request['agent_authorized'] = True
                     if request.method not in SAFE:
-                        if principal['permission'] == 'read':
+                        if principal['permission'] == 'read' and principal.get('capabilities') is None:
                             raise Problem('这个连接授权只有读取权限。', 403)
                         if not bearer and not same_origin(request):
                             raise Problem('请求来源不匹配，请通过配置的管理台地址访问。', 403)
@@ -149,7 +163,13 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
             async with trace(request, service, store):
                 response = await handler(request)
         except Problem as error:
-            response = web.json_response({'error': error.message, 'code': getattr(error, 'code', None) or {400: 'INVALID_REQUEST', 401: 'UNAUTHENTICATED', 403: 'FORBIDDEN', 404: 'NOT_FOUND', 409: 'CONFLICT', 415: 'UNSUPPORTED_MEDIA_TYPE', 429: 'RATE_LIMITED'}.get(error.status, 'REQUEST_FAILED')}, status=error.status)
+            code = error.code or {400: 'INVALID_REQUEST', 401: 'UNAUTHENTICATED', 403: 'FORBIDDEN',
+                                  404: 'NOT_FOUND', 409: 'CONFLICT', 415: 'UNSUPPORTED_MEDIA_TYPE',
+                                  429: 'RATE_LIMITED'}.get(error.status, 'INVALID_REQUEST')
+            payload = {'error': error.message, 'code': code}
+            if hasattr(error, 'required_permission'):
+                payload['required_permission'] = error.required_permission
+            response = web.json_response(payload, status=error.status)
         except web.HTTPException as error:
             response = web.json_response({'error': '请求过大。' if error.status == 413 else '请求地址或方法无效。', 'code': 'PAYLOAD_TOO_LARGE' if error.status == 413 else 'INVALID_ROUTE'}, status=error.status)
         except Exception as error:
@@ -161,7 +181,16 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
                                             'route': resource.canonical if resource else '/unknown'})
             response = web.json_response({'error': '操作未完成，请查看服务日志后重试。', 'code': 'INTERNAL_ERROR'}, status=500)
         if request.get('principal', {}).get('kind') == 'token':
-            await store.audit(request['principal']['id'], 'agent_request', f"{request.method} {request.match_info.route.resource.canonical if request.match_info.route.resource else '/unknown'} {response.status}")
+            resource = request.match_info.route.resource
+            ident = request.match_info.get('id', '')
+            # Do not persist arbitrary path fragments, query strings or bodies.
+            subject = ident if re.fullmatch(r'-?[0-9]{1,19}|[0-9a-f]{24}', ident) else None
+            try:
+                await store.token_event(request['principal'], request.method,
+                                        resource.canonical if resource else '/unknown', response.status,
+                                        client_ip(request), subject, code or ('REQUEST_FAILED' if response.status >= 400 else None))
+            except Exception:
+                LOGGER.warning('Token audit unavailable')
         if not request.path.startswith('/assets/'):
             response.headers['Cache-Control'] = 'no-store'
         response.headers.update({
@@ -210,7 +239,14 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
     @routes.get('/api/session')
     async def session(request):
         p = request['principal']
-        return web.json_response({'name': p['name'], 'permission': p['permission'], 'targets': p['targets'], 'demo': demo, 'account_type': 'agent' if p['kind'] == 'token' else 'preview_admin' if demo else 'console_admin', 'expires_at': p['expires_at'], 'version': web_version.WEB_VERSION, 'build': web_version.build(), 'capabilities': ['subscriptions:read', 'subscriptions:write'] if p['permission'] == 'write' else ['subscriptions:read'] if p['permission'] == 'read' else ['console:admin']})
+        caps = p.get('capabilities')
+        if caps is None:
+            caps = {'read': ['subscriptions:read'], 'write': ['subscriptions:read', 'subscriptions:write'],
+                    'admin': ['console:admin']}.get(p['permission'], [])
+        return web.json_response(dict(name=p['name'], permission=p['permission'], targets=p['targets'],
+                                      feeds=p.get('feeds'), demo=demo, capabilities=caps, expires_at=p['expires_at'],
+                                      account_type='agent' if p['kind']=='token' else 'preview_admin' if demo else 'console_admin',
+                                      version=web_version.WEB_VERSION, build=web_version.build()))
 
     @routes.get('/api/auth/account')
     async def account(request):
@@ -260,7 +296,8 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.get('/api/openapi.json')
     async def contract(request):
-        return web.json_response(openapi(request.app.router))
+        p = request['principal']
+        return web.json_response(openapi(request.app.router, legacy=p['kind']=='token' and p.get('capabilities') is None))
 
     @routes.post('/api/logout')
     async def logout(request):
@@ -271,7 +308,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.get('/api/dashboard')
     async def dashboard(request):
-        admin(request)
+        delegated(request)
         threshold = await service.threshold()
         total, active, feeds, attention = await asyncio.gather(
             db.Sub.all().count(), db.Sub.filter(state=1).count(), db.Feed.all().count(),
@@ -281,6 +318,11 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
         statistics = await store.statistics()
         if snapshot:
             statistics = {'available': False, 'totals': {'fetched': None, 'delivered': None, 'failed': None}, 'daily': []}
+        if request.get('agent_authorized'):
+            # Dashboard activity may contain URLs or unrelated chat names.
+            return web.json_response(dict(counts=dict(subscriptions=total, active=active, feeds=feeds, attention=attention),
+                                          statistics=statistics, usage=usage_counts, threshold=threshold,
+                                          started_at=settings['started_at']))
         return web.json_response({
             'counts': dict(subscriptions=total, active=active, feeds=feeds, users=usage_counts['known']['private'], channels=usage_counts['known']['channel'], groups=usage_counts['known']['group'], unknown=usage_counts['known']['unknown'], attention=attention),
             'usage': usage_counts,
@@ -295,7 +337,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.get('/api/status')
     async def status(request):
-        admin(request)
+        delegated(request)
         threshold = await service.threshold()
         attention = await (await service.sub_query(request['principal'], {})).filter(
             state=1, feed__error_count__gte=threshold).count()
@@ -304,7 +346,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.get('/api/statistics')
     async def statistics_window(request):
-        admin(request)
+        delegated(request)
         try:
             result = await store.statistics_window(
                 request.query.get('granularity', 'hour'), request.query.get('start'),
@@ -319,14 +361,14 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.get('/api/targets/{id}/activity')
     async def chat_activity(request):
-        admin(request)
+        delegated(request)
         user = await service.user(request.match_info['id'], request['principal'])
         page, size = service.pagination(request.query)
         return web.json_response(await chat_audit.events(store, user.id, page=page, size=size))
 
     @routes.post('/api/targets')
     async def register(request):
-        admin(request)
+        delegated(request)
         values = await body(request)
         async with service.mutation:
             result = await service.register(values.get('id'), request['principal'])
@@ -349,7 +391,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.patch('/api/targets/{id}')
     async def patch_target(request):
-        admin(request)
+        delegated(request)
         values = await body(request)
         async with service.mutation:
             user = await service.user(request.match_info['id'], request['principal'])
@@ -359,7 +401,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.patch('/api/targets/{id}/role')
     async def patch_role(request):
-        admin(request)
+        delegated(request)
         values = await body(request)
         roles = {'banned': -1, 'guest': 0, 'user': 1, 'admin': 100}
         if set(values) != {'role'} or not isinstance(values.get('role'), str) or values['role'] not in roles:
@@ -367,6 +409,8 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
         from ..command.inner.users import set_user_state
         async with service.mutation:
             user = await service.user(request.match_info['id'], request['principal'])
+            if request.get('agent_authorized') and (values['role'] != 'banned' or user.state == 100):
+                permissions.deny_scope()
             # Preserve destination type separately before changing upstream state.
             current = (await service.target_data([user]))[0]
             meta = (await store.target_map([user.id])).get(str(user.id))
@@ -382,7 +426,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.post('/api/targets/{id}/leave')
     async def leave(request):
-        admin(request)
+        delegated(request)
         values = await body(request)
         if values.get('confirm') != request.match_info['id']:
             raise Problem('请输入会话 ID 确认退出。')
@@ -395,7 +439,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
     @routes.get('/api/targets/{id}/opml')
     async def export(request):
         user = await service.user(request.match_info['id'], request['principal'])
-        return web.Response(body=await service.export(user), content_type='text/xml', headers={'Content-Disposition': f'attachment; filename="rsstt-{user.id}.opml"'})
+        return web.Response(body=await service.export(user, request['principal']), content_type='text/xml', headers={'Content-Disposition': f'attachment; filename="rsstt-{user.id}.opml"'})
 
     @routes.post('/api/targets/{id}/opml')
     async def import_opml(request):
@@ -485,7 +529,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.get('/api/settings')
     async def settings(request):
-        admin(request)
+        delegated(request)
         return web.json_response({'options': db.EffectiveOptions.options, 'console': await store.settings(),
                                   'bot': service.gateway.status(), 'origin': origin, 'demo': demo,
                                   'database': env.DATABASE_URL.split(':', 1)[0], 'version': web_version.WEB_VERSION,
@@ -495,7 +539,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
     @routes.post('/api/system/restart')
     async def restart(request):
         """Graceful exit, exactly like `docker restart`; the container's restart policy starts it again."""
-        admin(request)
+        delegated(request)
         values = await body(request)
         if values != {'confirm': True}:
             raise Problem('请确认重启。')
@@ -509,7 +553,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.patch('/api/settings')
     async def patch_settings(request):
-        admin(request)
+        delegated(request)
         values = await body(request)
         if not values or set(values) - (set(db.EffectiveOptions.options) | {'attention_threshold', 'fetch_run_rows'}):
             raise Problem('包含不支持的设置项。')
@@ -543,9 +587,9 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.get('/api/runtime-config')
     async def runtime_config(request):
-        admin(request)
+        delegated(request)
         try:
-            return web.json_response(describe_runtime())
+            return web.json_response(describe_runtime(request))
         except ConfigError as error:
             store.diagnostics.emit('system', 'error', 'runtime_config.read_failed', '无法读取运行配置，请检查配置文件。',
                                    detail=str(error), context={'stage': 'configuration', 'exception_type': type(error).__name__})
@@ -553,14 +597,16 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.patch('/api/runtime-config')
     async def patch_runtime_config(request):
-        admin(request)
+        delegated(request)
         values = await body(request)
         if not values:
             raise Problem('没有可保存的运行配置。')
         async with service.mutation:
             try:
+                if request.get('agent_authorized') and set(values) - permissions.RUNTIME_KEYS:
+                    permissions.deny_scope()
                 runtime.save(values)
-                result = describe_runtime()
+                result = describe_runtime(request)
             except ConfigError as error:
                 store.diagnostics.emit('system', 'warning', 'runtime_config.rejected', '运行配置未保存，请检查配置项。',
                                        detail=str(error), context={'stage': 'configuration', 'exception_type': type(error).__name__})
@@ -590,46 +636,9 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
         await store.audit(request['principal']['name'], '自动获取 Telegraph Token（待重启）', f'{len(tokens)} 个')
         store.diagnostics.emit('system', 'info', 'runtime_config.saved', '运行配置已保存，等待重启生效。',
                                context={'stage': 'configuration'})
-        return web.json_response({'added': len(tokens), 'total': len(merged), **describe_runtime()})
+        return web.json_response({'added': len(tokens), 'total': len(merged), **describe_runtime(request)})
 
-    @routes.get('/api/tokens')
-    async def tokens(request):
-        admin(request)
-        items = await store.tokens()
-        for item in items:
-            item['targets'] = json.loads(item['targets'])
-        return web.json_response({'items': items})
-
-    @routes.post('/api/tokens')
-    async def issue(request):
-        admin(request)
-        values = await body(request)
-        name, permission, target_ids = values.get('name'), values.get('permission'), values.get('targets')
-        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or permission not in ('read', 'write'):
-            raise Problem('请填写名称并选择 read 或 write 权限。')
-        if values.get('all_targets') is True:
-            target_ids = None
-        elif not isinstance(target_ids, list) or not 1 <= len(target_ids) <= 100:
-            raise Problem('请选择至少一个会话，或明确允许全部会话。')
-        else:
-            target_ids = list(dict.fromkeys(str(chat_id(ident)) for ident in target_ids))
-            for ident in target_ids:
-                await service.user(ident, request['principal'])
-        days = integer(values.get('days', 90), '有效天数', 1, 365)
-        if len(await store.tokens()) >= 100:
-            raise Problem('最多保留 100 个有效连接授权。')
-        ident, secret = await store.issue(name.strip(), 'token', permission, target_ids, days)
-        await store.audit('管理员', '创建连接授权', name.strip())
-        store.diagnostics.emit('system', 'info', 'auth.token_issued', 'API 访问令牌已创建。')
-        return web.json_response({'id': ident, 'token': secret}, status=201)
-
-    @routes.delete('/api/tokens/{id}')
-    async def revoke(request):
-        admin(request)
-        await store.execute("DELETE FROM credentials WHERE id=? AND kind='token'", (request.match_info['id'],))
-        await store.audit('管理员', '撤销连接授权', request.match_info['id'])
-        store.diagnostics.emit('system', 'info', 'auth.token_revoked', 'API 访问令牌已撤销。')
-        return web.json_response({'ok': True})
+    tokens.install(routes, service, admin, body)
 
     @routes.get('/')
     async def index(request):
@@ -660,7 +669,7 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
         return web.Response(body=raw, content_type=content_type, charset=None if path.suffix == '.png' else 'utf-8', headers=headers)
 
     from .backup_api import install as install_backups
-    install_backups(routes, service, env.DATABASE_URL, admin, body)
+    install_backups(routes, service, env.DATABASE_URL, delegated, body)
     notifier = await notifications.Notifications(store, offline=demo or bool(snapshot), origin=origin).open()
 
     async def notification_start(app):
@@ -675,34 +684,37 @@ async def create_app(store, password, origin, gateway=None, demo=False, snapshot
 
     @routes.get('/api/notifications')
     async def notification_config(request):
-        admin(request)
+        delegated(request)
         return web.json_response(await notifier.summary())
 
     @routes.patch('/api/notifications')
     async def notification_save(request):
-        admin(request)
-        return web.json_response(await notifier.configure(await body(request)))
+        delegated(request)
+        values = await body(request)
+        if request.get('agent_authorized'):
+            permissions.channel_changes(values)
+        return web.json_response(await notifier.configure(values))
 
     @routes.get('/api/notifications/history')
     async def notification_history(request):
-        admin(request)
+        delegated(request)
         return web.json_response({'items': await notifier.history()})
 
     @routes.post('/api/notifications/test')
     async def notification_test(request):
-        admin(request)
+        delegated(request)
         return web.json_response(await notifier.test((await body(request)).get('channel')))
 
     from .subscriptions import install
     install(routes, service, body, admin)
     from .diagnostics_api import install as install_diagnostics
-    install_diagnostics(routes, service, admin)
-    articles.routes(routes, service, admin)
+    install_diagnostics(routes, service, delegated)
+    articles.routes(routes, service, delegated)
     from .manual_fetch import install as install_manual_fetch
-    manual_fetch = install_manual_fetch(routes, service, admin, body, snapshot=snapshot)
+    manual_fetch = install_manual_fetch(routes, service, delegated, body, snapshot=snapshot)
 
     from . import delivery_guard
-    delivery_guard.install(routes, notifier, manual_fetch, admin, body)
+    delivery_guard.install(routes, notifier, manual_fetch, delegated, body)
 
     async def close_manual_fetch(application):
         await manual_fetch.close()

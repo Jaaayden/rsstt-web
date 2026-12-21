@@ -26,13 +26,13 @@ const enSidebar = [
   { text: 'Get started', items: [
     { text: 'Overview', link: '/en/' },
     { text: 'Quick start', link: '/en/guide/deployment' },
-    { text: 'Migrate & roll back', link: '/en/guide/migration' }
+    { text: 'Migrate & roll back', link: '/en/guide/migration' },
+    { text: 'API & agents', link: '/en/guide/api' }
   ] },
   { text: 'More (Chinese)', items: [
     { text: 'Nginx & HTTPS', link: '/guide/https' },
     { text: 'Using the console', link: '/guide/console' },
     { text: 'Configuration', link: '/guide/configuration' },
-    { text: 'API & agents', link: '/guide/api' },
     { text: 'Troubleshooting', link: '/guide/troubleshooting' },
     { text: 'Changelog', link: '/changelog' }
   ] }

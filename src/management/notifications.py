@@ -233,6 +233,42 @@ class Notifications:
         # Explicit lossy backpressure: retain newest 200 jobs, including pending jobs.
         await self.store.db.execute('DELETE FROM notify_jobs WHERE id NOT IN (SELECT id FROM notify_jobs ORDER BY id DESC LIMIT 200)')
 
+    async def queue_token_reminders(self, now=None):
+        now = time.time() if now is None else now
+        async with self.lock:
+            cfg = await self.config()
+            if not cfg['policy']['enabled'] or not cfg['channels'].get('bark', {}).get('enabled'):
+                return
+            # Queue and claim the expiry together, so a failed write or worker
+            # restart cannot consume the reminder or enqueue it repeatedly.
+            async with self.store.transaction() as db:
+                async with db.execute("""SELECT c.id,c.expires_at FROM credentials c JOIN token_meta m ON c.id=m.id
+                    WHERE c.kind='token' AND m.enabled=1 AND m.remind_days>0 AND c.expires_at>?
+                      AND c.expires_at<=?+m.remind_days*86400 AND m.reminded_for IS NOT c.expires_at
+                    ORDER BY c.expires_at""", (now, now)) as cursor:
+                    rows = await cursor.fetchall()
+                for ident, expires_at in rows:
+                    await self.enqueue(cfg, 'token.expiring', f'{ident}:{expires_at}', now, 'bark')
+                    await db.execute('UPDATE token_meta SET reminded_for=? WHERE id=?', (expires_at, ident))
+
+    @staticmethod
+    def reminder_subject(subject):
+        try:
+            ident, expiry = subject.split(':', 1)
+            return ident, float(expiry)
+        except (AttributeError, ValueError):
+            return None
+
+    async def expiring_token(self, subject):
+        grant = self.reminder_subject(subject)
+        if not grant:
+            return None
+        now = time.time()
+        rows = await self.store.rows("""SELECT c.id,c.name,c.expires_at FROM credentials c JOIN token_meta m ON c.id=m.id
+            WHERE c.kind='token' AND c.id=? AND c.expires_at=? AND m.enabled=1 AND m.remind_days>0
+              AND c.expires_at>? AND c.expires_at<=?+m.remind_days*86400""", (*grant, now, now))
+        return rows[0] if rows else None
+
     async def test(self, channel):
         if channel not in KINDS:
             raise Problem('通知渠道无效。')
@@ -258,7 +294,11 @@ class Notifications:
         status = 'cancelled'
         failure = None
         started = time.monotonic()
-        if channel and channel['enabled'] and (cfg['policy']['enabled'] or job['event'] == 'test'):
+        reminder = job['event'] == 'token.expiring'
+        if reminder and job['channel'] == 'bark':
+            job['expiring_token'] = await self.expiring_token(job['subject'])
+        if (channel and channel['enabled'] and (cfg['policy']['enabled'] or job['event'] == 'test')
+                and (not reminder or job.get('expiring_token'))):
             try:
                 if self.offline:
                     status = 'simulated'
@@ -269,7 +309,14 @@ class Notifications:
                 failure = error
                 status = 'failed' if attempts >= 3 else 'pending'
         due = time.time() + 30 * attempts
-        await self.store.execute('UPDATE notify_jobs SET status=?,attempts=?,due=? WHERE id=?', (status, attempts, due, job['id']))
+        async with self.store.transaction() as db:
+            await db.execute('UPDATE notify_jobs SET status=?,attempts=?,due=? WHERE id=?', (status, attempts, due, job['id']))
+            if reminder and status == 'cancelled':
+                grant = self.reminder_subject(job['subject'])
+                if grant:
+                    # Re-enabling notifications or changing the reminder window
+                    # should allow a still-due reminder which was never sent.
+                    await db.execute('UPDATE token_meta SET reminded_for=NULL WHERE id=? AND reminded_for=?', grant)
         context = {'channel': job['channel'], 'attempt': attempts, 'status': status, 'stage': 'send',
                    'duration_ms': round((time.monotonic() - started) * 1000)}
         if channel and channel.get('url'):
@@ -290,6 +337,8 @@ class Notifications:
             'simulated': ('notification.simulated', '离线模式：已模拟通知投递。', 'info'),
             'cancelled': ('notification.cancelled', '通知渠道已停用，取消本次投递。', 'info'),
         }[status]
+        if reminder and status == 'cancelled':
+            message = '令牌到期提醒条件已变化，取消本次投递。'
         await self._diagnostic('notification', level, code, message, detail=detail, context=context,
                                  feed_id=job['subject'] if job['event'].startswith('fetch.') else None,
                                  target_id=job['subject'] if job['event'].startswith('user.') else None)
@@ -297,8 +346,12 @@ class Notifications:
 
     async def run(self):
         next_cleanup = time.time() + 3600
+        next_token_scan = 0
         while True:
             try:
+                if time.monotonic() >= next_token_scan:
+                    await self.queue_token_reminders()
+                    next_token_scan = time.monotonic() + 60
                 if time.time() >= next_cleanup:
                     await delivery_guard.cleanup(self.store, time.time())
                     next_cleanup = time.time() + 3600
@@ -375,6 +428,18 @@ class Notifications:
             elif event == 'delivery.digest':
                 title, body = await delivery_guard.digest(self.store, int(subject), T)
                 body += link('settings?section=guard')
+            elif event == 'token.expiring':
+                from .diagnostics import text
+                token = job.get('expiring_token') or await self.expiring_token(subject)
+                if token is None:
+                    raise ValueError('Token reminder no longer due')
+                name = text(token['name'], 320)
+                ident = token['id']
+                expiry = datetime.fromtimestamp(token['expires_at'], timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+                title = T('API 令牌即将到期', 'API token is expiring')
+                body = T(f'「{name}」\nID：{ident}\n到期时间：{expiry}\n请在管理台更新令牌有效期。',
+                         f'“{name}”\nID: {ident}\nExpires: {expiry}\nUpdate the token expiry in the console.')
+                body += link('settings?section=tokens')
             elif event == 'user.first_seen':
                 meta = (await self.store.target_map([int(subject)])).get(str(subject)) or {}
                 ident = int(subject)

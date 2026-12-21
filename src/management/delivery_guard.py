@@ -8,7 +8,7 @@ from datetime import datetime
 from aiohttp import web
 from feedparser import FeedParserDict
 
-from . import articles, diagnostics
+from . import articles, diagnostics, permissions
 from .service import Problem, integer
 
 RETENTION = 7 * 86400
@@ -188,17 +188,24 @@ def install(routes, engine, manual, admin, body):
     store = engine.store
     replay_lock = asyncio.Lock()
 
+    async def scoped_feed(request):
+        feed = integer(request.match_info['id'], 'ID', 1, 2**31-1)
+        scope = await diagnostics.RecordScope.resolve(manual.service, request['principal'])
+        scope.check_feed(feed)
+        return feed
+
     @routes.get('/api/guard/feeds/{id}')
     async def read_rules(request):
         admin(request)
-        return web.json_response(await rules(engine, integer(request.match_info['id'], 'ID', 1, 2**31-1)))
+        return web.json_response(await rules(engine, await scoped_feed(request)))
 
     @routes.patch('/api/guard/feeds/{id}')
     async def patch_rules(request):
         admin(request)
-        feed = integer(request.match_info['id'], 'ID', 1, 2**31-1)
         values = await body(request)
-        async with engine.lock:
+        async with manual.service.mutation, engine.lock:
+            feed = await scoped_feed(request)
+            await permissions.check_shared(request['principal'], feed)
             if values == {'action': 'release'}:
                 await release(store, feed)
             else:
@@ -211,22 +218,48 @@ def install(routes, engine, manual, admin, body):
         from .. import db
         page = integer(request.query.get('page', 1), 'page', 1, 100000)
         now = time.time()
-        items = await store.rows("""SELECT id,feed,at,total,blocked,reason FROM guard_runs
-            WHERE at>? ORDER BY id DESC LIMIT 31 OFFSET ?""", (now-RETENTION, (page-1)*30))
-        active = await store.rows('SELECT feed,until_at FROM guard_feed WHERE until_at>?', (now,))
+        scope = await diagnostics.RecordScope.resolve(manual.service, request['principal'])
+        args = []
+        where = diagnostics.in_scope('feed', scope.feeds, args)
+        active = await store.rows(f'SELECT feed,until_at FROM guard_feed WHERE until_at>? AND {where}', (now, *args))
+        if scope.targets is not None:
+            targets = diagnostics.in_scope('r.target', scope.targets, args)
+            where += f""" AND EXISTS (SELECT 1 FROM guard_posts p JOIN guard_review r ON r.post=p.id
+                WHERE p.run=guard_runs.id AND {targets})"""
+        items = await store.rows(f"""SELECT id,feed,at,total,blocked,reason FROM guard_runs
+            WHERE at>? AND {where} ORDER BY id DESC LIMIT 31 OFFSET ?""", (now-RETENTION, *args, (page-1)*30))
         ids = {r['feed'] for r in items + active}
         names = {f.id: diagnostics.text(f.title, 160) for f in await db.Feed.filter(id__in=list(ids))} if ids else {}
         for row in items + active:
             row['name'] = names.get(row['feed']) or '#' + str(row['feed'])
         return web.json_response(dict(items=items[:30], more=len(items)>30, active=active))
 
+    def review_query(scope, run, *, sub=None, post=None):
+        # Historical recipients are immutable. A subscription ID alone cannot authorize a past destination.
+        sql = """ FROM guard_posts p JOIN guard_review r ON p.id=r.post JOIN guard_runs b ON b.id=p.run
+            WHERE p.run=? AND b.at>?"""
+        args = [run, time.time()-RETENTION]
+        if sub is not None:
+            sql += ' AND r.sub=?'
+            args.append(sub)
+        if post is not None:
+            sql += ' AND p.id=?'
+            args.append(post)
+        if scope.feeds is not None:
+            sql += ' AND ' + diagnostics.in_scope('b.feed', scope.feeds, args)
+        if scope.targets is not None:
+            sql += ' AND ' + diagnostics.in_scope('r.target', scope.targets, args)
+        return sql, args
+
     @routes.get('/api/guard/runs/{id}')
     async def detail(request):
         admin(request)
         run = integer(request.match_info['id'], 'ID', 1, 2**63-1)
-        rows = await store.rows("""SELECT p.id,p.title,p.published,r.sub,r.target,r.status
-            FROM guard_posts p JOIN guard_review r ON p.id=r.post JOIN guard_runs b ON b.id=p.run
-            WHERE p.run=? AND b.at>? ORDER BY r.sub,p.id""", (run, time.time()-RETENTION))
+        scope = await diagnostics.RecordScope.resolve(manual.service, request['principal'])
+        sql, args = review_query(scope, run)
+        rows = await store.rows('SELECT p.id,p.title,p.published,r.sub,r.target,r.status' + sql + ' ORDER BY r.sub,p.id', args)
+        if scope.feeds is not None and not rows:
+            permissions.deny_scope()
         meta = await store.target_map(list({int(r['target']) for r in rows}))
         for row in rows:
             row['chat'] = (meta.get(row['target']) or {}).get('title') or row['target']
@@ -236,28 +269,46 @@ def install(routes, engine, manual, admin, body):
     async def review(request):
         admin(request)
         values = await body(request)
+        principal = request['principal']
+        action = values.get('action')
+        permissions.require(principal, 'guard:replay' if action == 'replay' else 'guard:write')
         run = integer(request.match_info['id'], 'ID', 1, 2**63-1)
         sub_id = integer(values.get('sub'), 'ID', 1, 2**31-1)
         if values.get('confirm') is not True:
             raise Problem('请确认操作。')
-        if values.get('action') == 'ignore':
-            await store.execute("""UPDATE guard_review SET status='ignored' WHERE sub=? AND status='pending'
-                AND post IN (SELECT id FROM guard_posts WHERE run=?)""", (sub_id, run))
+        if action == 'ignore':
+            scope = await diagnostics.RecordScope.resolve(manual.service, principal)
+            sql, args = review_query(scope, run, sub=sub_id)
+            if scope.feeds is not None and not await store.rows('SELECT 1' + sql + ' LIMIT 1', args):
+                permissions.deny_scope()
+            await store.execute(f"""UPDATE guard_review SET status='ignored' WHERE sub=? AND status='pending'
+                AND post IN (SELECT p.id{sql})""", (sub_id, *args))
             return web.json_response(dict(ok=True))
-        if values.get('action') != 'replay' or engine.offline:
+        if action != 'replay' or engine.offline:
             raise Problem('无法执行补发。', 409)
         post = integer(values.get('post'), 'ID', 1, 2**63-1)
+
+        async def replay_principal():
+            if principal['kind'] != 'token':
+                return principal
+            current = await store.refresh_principal(principal)
+            if current is None:
+                raise Problem('令牌已失效。', 401)
+            permissions.require(current, 'guard:replay')
+            return current
+
         async with replay_lock:
-            rows = await store.rows("""SELECT p.payload,b.feed,r.target FROM guard_posts p
-                JOIN guard_review r ON p.id=r.post JOIN guard_runs b ON b.id=p.run
-                WHERE p.id=? AND p.run=? AND r.sub=? AND r.status='pending' AND b.at>?""",
-                                    (post, run, sub_id, time.time()-RETENTION))
-            if not rows:
+            scope = await diagnostics.RecordScope.resolve(manual.service, await replay_principal())
+            sql, args = review_query(scope, run, sub=sub_id, post=post)
+            rows = await store.rows('SELECT p.payload,b.feed,r.target,r.status' + sql, args)
+            if scope.feeds is not None and not rows:
+                permissions.deny_scope()
+            if not rows or rows[0]['status'] != 'pending':
                 raise Problem('无法执行补发。', 409)
             row = rows[0]
-            principal = request['principal']
+
             async def resolve():
-                sub = await manual.subscription(sub_id, principal)
+                sub = await manual.subscription(sub_id, await replay_principal())
                 if sub.feed_id != row['feed'] or str(sub.user_id) != row['target']:
                     raise Problem('无法执行补发。', 409)
                 return sub

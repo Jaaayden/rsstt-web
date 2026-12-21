@@ -14,6 +14,7 @@ import logging
 
 from .. import db
 from . import feed_options
+from .permissions import require
 from .service import Problem, SUB_PATCH_KEYS, chat_id
 from .subscriptions import replace_recipients, source
 
@@ -62,6 +63,9 @@ def validate(service, principal, changes, administrator):
         plan['fetch_options'] = feed
     add = recipient_list(service, principal, changes, 'add_recipients')
     remove = recipient_list(service, principal, changes, 'remove_recipients')
+    if remove:
+        require(principal, 'subscriptions:delete')
+        require(principal, 'recipients:replace')
     if set(add) & set(remove):
         raise Problem('同一个会话不能同时添加和移除。')
     if add or remove:

@@ -127,9 +127,9 @@ export WEB_PASSWORD="$(.venv/bin/python -c 'import getpass; print(getpass.getpas
 
 ## 接入 Agent
 
-在 **设置 → API 访问** 创建有名称的令牌，选择只读或订阅读写权限、允许管理的会话和有效期。完整密钥只显示一次，可以随时撤销。
+在 **设置 → API 访问** 创建有名称的令牌，选择权限预设或自定义权限、允许管理的会话和订阅源、有效期与到期提醒。令牌可以编辑、停用、撤销或轮换，完整密钥仅在创建和轮换时显示一次。已有只读、订阅读写令牌保留原有接口契约。
 
-API 使用 `Authorization: Bearer <token>`。需认证的机器契约位于 `/api/openapi.json`，`/api/session` 可查询令牌范围。订阅读写权限不授予管理台管理、凭据管理、备份或私有交互记录读取权限。
+API 使用 `Authorization: Bearer <token>`。`/api/openapi.json` 提供实际安装的 Agent API 及各项权限要求，`/api/session` 可查询当前令牌的能力、范围和到期时间。账户安全、令牌管理、角色提权及备份恢复均由网页登录管理员操作。
 
 内置 CLI 支持私有令牌文件、环境变量和标准输入。例如，将令牌保存在当前用户拥有且权限为 `0600` 的文件后：
 
@@ -137,10 +137,10 @@ API 使用 `Authorization: Bearer <token>`。需认证的机器契约位于 `/ap
 .venv/bin/python -m src.management.agent_cli \
   --url http://127.0.0.1:8730 \
   --token-file /path/to/private/token-file \
-  /api/session
+  --permissions
 ```
 
-写操作默认只打印本地计划，添加 `--apply` 才会执行；删除与接收者替换还需 `--confirm-delete`。完整契约和示例见[认证与 Agent 接入](docs/pr-01-auth-agent.md)。
+使用 `--openapi` 获取当前接口契约。写操作默认只打印脱敏的本地计划，添加 `--apply` 才会执行。删除、替换和移除接收者还需 `--confirm-delete`，推送等高风险操作还需 `--confirm-risk`。权限详情、令牌管理和示例见 [API 与 Agent](website/guide/api.md)。
 
 ## 开发与验证
 

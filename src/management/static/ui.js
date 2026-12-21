@@ -133,8 +133,8 @@ export function Switch({ checked, onChange, label, description, disabled }) {
     </label>`;
 }
 
-export function Segmented({ value, onChange, options, size }) {
-    return html`<div class="segmented ${size ? "segmented-" + size : ""}" role="radiogroup">
+export function Segmented({ value, onChange, options, size, label }) {
+    return html`<div class="segmented ${size ? "segmented-" + size : ""}" role="radiogroup" aria-label=${label}>
         ${options.map(
             ([v, label]) =>
                 html`<button
@@ -185,6 +185,19 @@ export function SearchInput({ value, onInput, placeholder, delay = 250 }) {
 }
 
 /* ---------- display ---------- */
+export function Card({ title, description, children, footer }) {
+    return html`<section class="card">
+        <div class="card-head">
+            <div>
+                <h2>${title}</h2>
+                ${description ? html`<div class="sub">${description}</div>` : null}
+            </div>
+        </div>
+        <div class="card-body">${children}</div>
+        ${footer ? html`<div class="drawer-foot" style="border-radius:0 0 var(--radius-lg) var(--radius-lg)">${footer}</div>` : null}
+    </section>`;
+}
+
 export const Badge = ({ tone = "neutral", children, dot }) =>
     html`<span class="badge badge-${tone}">${dot ? html`<i class="dot"></i>` : null}${children}</span>`;
 
@@ -339,13 +352,13 @@ export function Tabs({ value, onChange, tabs }) {
     </nav>`;
 }
 
-export function Modal({ title, children, footer, onClose, size }) {
-    useEscape(onClose);
-    return html`<div class="modal-backdrop" onMouseDown=${(e) => e.target === e.currentTarget && onClose()}>
-        <div class="modal ${size ? "modal-" + size : ""}" role="dialog" aria-modal="true">
+export function Modal({ title, children, footer, onClose, size, dismissible = true }) {
+    useEscape(onClose, dismissible);
+    return html`<div class="modal-backdrop" onMouseDown=${(e) => dismissible && e.target === e.currentTarget && onClose()}>
+        <div class="modal ${size ? "modal-" + size : ""}" role="dialog" aria-modal="true" aria-label=${typeof title === "string" ? title : undefined}>
             <header class="modal-head">
                 <h3>${title}</h3>
-                <${IconButton} icon="close" label=${L("关闭", "Close")} onClick=${onClose} />
+                ${dismissible ? html`<${IconButton} icon="close" label=${L("关闭", "Close")} onClick=${onClose} />` : null}
             </header>
             <div class="modal-body">${children}</div>
             ${footer ? html`<footer class="modal-foot">${footer}</footer>` : null}
@@ -504,23 +517,28 @@ export function useRoute() {
 }
 
 /* ---------- chat picker (searchable, multi or single) ---------- */
-export function ChatPicker({ value = [], onChange, multiple = true, exclude = [], placeholder }) {
+export function ChatPicker({ value = [], onChange, multiple = true, exclude = [], placeholder, visibility = "unbanned", includeDeparted = false }) {
     const [q, setQ] = useState("");
     const [open, setOpen] = useState(false);
     const [items, setItems] = useState([]);
     const [known, setKnown] = useState({});
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState(null);
     const box = useRef();
     useEffect(() => {
         let alive = true;
-        api("/targets" + qs({ q, visibility: "unbanned", size: 30 }))
+        setLoading(true);
+        setError(null);
+        api("/targets" + qs({ q, visibility, size: 30, include_departed: includeDeparted ? "true" : undefined }))
             .then((data) => {
                 if (!alive) return;
                 setItems(data.items);
                 setKnown((k) => ({ ...k, ...Object.fromEntries(data.items.map((c) => [c.id, c])) }));
             })
-            .catch(() => {});
+            .catch((err) => { if (alive) setError(err.message); })
+            .finally(() => { if (alive) setLoading(false); });
         return () => (alive = false);
-    }, [q]);
+    }, [q, visibility, includeDeparted]);
     useEffect(() => {
         const close = (e) => box.current && !box.current.contains(e.target) && setOpen(false);
         document.addEventListener("mousedown", close);
@@ -573,7 +591,9 @@ export function ChatPicker({ value = [], onChange, multiple = true, exclude = []
         </div>
         ${open
             ? html`<div class="picker-menu">
-                  ${visible.length
+                  ${loading ? html`<div class="picker-empty">${L("正在搜索…", "Searching…")}</div>`
+                    : error ? html`<div class="picker-empty" role="alert">${error}</div>`
+                    : visible.length
                       ? visible.map(
                             (chat) =>
                                 html`<button
