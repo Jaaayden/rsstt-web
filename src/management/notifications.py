@@ -16,7 +16,31 @@ from . import delivery_guard
 active = None
 KINDS = ('bot', 'bark', 'telegram', 'webhook', 'ntfy')
 DEFAULT_POLICY = dict(enabled=False, threshold=3, cooldown=3600, new_users=True,
+                      notify_recovery=True, digest_window=900,
                       guard_enabled=False, guard_limit=20, guard_hours=72, guard_window=60, guard_count=30, guard_hold=6)
+
+
+def source_group(link, subject):
+    """Group feeds by safe host/first-segment key without leaking query secrets."""
+    if link:
+        try:
+            parsed = urlsplit(link)
+            host = (parsed.hostname or '').lower()
+            if host:
+                segments = [seg for seg in parsed.path.split('/') if seg]
+                if (len(segments) >= 2
+                        and re.fullmatch(r'[A-Za-z0-9._-]{1,32}', segments[0])
+                        and not re.fullmatch(r'[0-9a-fA-F]{16,}', segments[0])):
+                    return f'{host}/{segments[0].lower()}'
+                return host
+        except (ValueError, TypeError):
+            pass
+    return f'feed:{subject}'
+
+
+async def _one(conn, sql, args=()):
+    async with conn.execute(sql, args) as cursor:
+        return await cursor.fetchone()
 
 
 class NotificationDeliveryError(RuntimeError):
@@ -78,6 +102,10 @@ class Notifications:
         await self.store.execute('CREATE TABLE IF NOT EXISTS notify_config (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
         await self.store.execute('CREATE TABLE IF NOT EXISTS notify_seen (kind TEXT, subject TEXT, latched INTEGER DEFAULT 0, last_at REAL DEFAULT 0, PRIMARY KEY(kind,subject))')
         await self.store.execute('CREATE TABLE IF NOT EXISTS notify_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT, event TEXT, subject TEXT, status TEXT, attempts INTEGER DEFAULT 0, due REAL, created REAL)')
+        await self.store.execute('CREATE TABLE IF NOT EXISTS notify_fetch_state (subject TEXT PRIMARY KEY, grp TEXT NOT NULL, alerted INTEGER NOT NULL DEFAULT 0, fail_batch INTEGER)')
+        await self.store.execute("CREATE TABLE IF NOT EXISTS notify_fetch_batches (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, grp TEXT NOT NULL DEFAULT '', opened_at REAL NOT NULL, due_at REAL NOT NULL, root_subject TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open')")
+        await self.store.execute("CREATE TABLE IF NOT EXISTS notify_fetch_items (batch_id INTEGER NOT NULL, subject TEXT NOT NULL, grp TEXT NOT NULL DEFAULT '', at REAL NOT NULL, PRIMARY KEY(batch_id, subject))")
+        await self.store.execute('CREATE INDEX IF NOT EXISTS notify_fetch_batches_lookup ON notify_fetch_batches(kind, state, grp)')
         await delivery_guard.initialize(self.store)
         return self
 
@@ -119,11 +147,14 @@ class Notifications:
             if not isinstance(policy, dict) or set(policy) - set(DEFAULT_POLICY):
                 raise Problem('通知策略字段无效。')
             for k, v in policy.items():
-                if k in ('enabled', 'new_users', 'guard_enabled'):
+                if k in ('enabled', 'new_users', 'notify_recovery', 'guard_enabled'):
                     if type(v) is not bool:
                         raise Problem('通知开关必须为布尔值。')
                 elif k in delivery_guard.RANGES:
                     delivery_guard.validate(k, v)
+                elif k == 'digest_window':
+                    if type(v) is not int or not (v == 0 or 60 <= v <= 86400):
+                        raise Problem('汇总窗口为 0（关闭）或 60–86400 秒。')
                 elif type(v) is not int or not (1 <= v <= (100 if k == 'threshold' else 604800)):
                     raise Problem('阈值为 1–100，冷却为 1–604800 秒。')
             cfg['policy'].update(policy)
@@ -195,6 +226,14 @@ class Notifications:
                                      target_id=subject if kind == 'user' else None,
                                      context={**context, 'stage': 'queue', 'status': 'failed'})
 
+    async def _feed_group(self, subject):
+        try:
+            from .. import db
+            feed = await db.Feed.get_or_none(id=int(subject))
+            return source_group(feed.link if feed else '', subject)
+        except Exception:
+            return f'feed:{subject}'
+
     async def event(self, kind, subject, count):
         if kind == 'fetch' and await self._fetch_is_routine(subject, count):
             return
@@ -206,32 +245,225 @@ class Notifications:
             if kind == 'user' and old['latched']:
                 return
             reached = kind == 'user' or count >= p['threshold']
-            trigger = reached and not old['latched'] and time.time() - old['last_at'] >= p['cooldown']
+            now = time.time()
+            trigger = reached and not old['latched'] and now - old['last_at'] >= p['cooldown']
             # A feed that alerted earlier and now fetches cleanly gets one recovery notice.
             recovered = kind == 'fetch' and old['latched'] and count == 0
-            now = time.time()
+            resolved_grp = None
+            if kind == 'fetch' and (trigger or recovered or (reached and not old['latched'])):
+                need_grp = not recovered
+                if recovered:
+                    st_check = await self.store.rows('SELECT grp FROM notify_fetch_state WHERE subject=?', (subject,))
+                    need_grp = not st_check
+                if need_grp:
+                    resolved_grp = await self._feed_group(subject)
             # State and jobs commit together: crash cannot consume an event without its job.
             async with self.store.lock:
+                conn = self.store.db
                 try:
-                    await self.store.db.execute('INSERT OR REPLACE INTO notify_seen VALUES (?,?,?,?)', (kind, subject, int(reached), now if trigger else old['last_at']))
-                    if trigger and p['enabled'] and (kind != 'user' or p['new_users']):
-                        await self.enqueue(cfg, 'user.first_seen' if kind == 'user' else 'fetch.failed', subject, now)
-                    elif recovered and p['enabled']:
-                        await self.enqueue(cfg, 'fetch.recovered', subject, now)
-                    await self.store.db.commit()
+                    await conn.execute('INSERT OR REPLACE INTO notify_seen VALUES (?,?,?,?)', (kind, subject, int(reached), now if trigger else old['last_at']))
+                    if kind == 'user':
+                        if trigger and p['enabled'] and p['new_users']:
+                            await self.enqueue(cfg, 'user.first_seen', subject, now)
+                    elif reached and not old['latched'] and not trigger:
+                        await conn.execute(
+                            'INSERT OR REPLACE INTO notify_fetch_state(subject,grp,alerted,fail_batch) VALUES (?,?,0,NULL)',
+                            (subject, resolved_grp),
+                        )
+                    elif trigger and not p['enabled']:
+                        await conn.execute(
+                            'INSERT OR REPLACE INTO notify_fetch_state(subject,grp,alerted,fail_batch) VALUES (?,?,0,NULL)',
+                            (subject, resolved_grp),
+                        )
+                    elif trigger and p['enabled']:
+                        await conn.execute(
+                            "DELETE FROM notify_fetch_items WHERE subject=? AND batch_id IN "
+                            "(SELECT id FROM notify_fetch_batches WHERE kind='recovered' AND state='open')",
+                            (subject,),
+                        )
+                        window = p['digest_window']
+                        if window == 0:
+                            await conn.execute(
+                                'INSERT OR REPLACE INTO notify_fetch_state(subject,grp,alerted,fail_batch) VALUES (?,?,1,NULL)',
+                                (subject, resolved_grp),
+                            )
+                            await self.enqueue(cfg, 'fetch.failed', subject, now)
+                        else:
+                            await conn.execute(
+                                "UPDATE notify_fetch_batches SET state='sealed' WHERE kind='failed' AND state='open' AND due_at<=?",
+                                (now,),
+                            )
+                            batch = await _one(
+                                conn,
+                                "SELECT id, opened_at, due_at, root_subject FROM notify_fetch_batches "
+                                "WHERE kind='failed' AND state='open' AND due_at>? ORDER BY id DESC LIMIT 1",
+                                (now,),
+                            )
+                            joined = False
+                            if batch is not None:
+                                has_items = bool(await _one(conn, 'SELECT 1 FROM notify_fetch_items WHERE batch_id=? LIMIT 1', (batch[0],)))
+                                root_still_latched = bool(await _one(conn, "SELECT 1 FROM notify_seen WHERE kind='fetch' AND subject=? AND latched=1", (batch[3],)))
+                                if has_items or (root_still_latched and subject != batch[3]):
+                                    await conn.execute(
+                                        'INSERT OR REPLACE INTO notify_fetch_items(batch_id,subject,grp,at) VALUES (?,?,?,?)',
+                                        (batch[0], subject, resolved_grp, now),
+                                    )
+                                    await conn.execute(
+                                        'INSERT OR REPLACE INTO notify_fetch_state(subject,grp,alerted,fail_batch) VALUES (?,?,0,?)',
+                                        (subject, resolved_grp, batch[0]),
+                                    )
+                                    if not await _one(conn, "SELECT id FROM notify_jobs WHERE event='fetch.failed.digest' AND subject=? AND status='pending'", (str(batch[0]),)):
+                                        await self.enqueue(cfg, 'fetch.failed.digest', str(batch[0]), now, due=batch[2])
+                                    joined = True
+                                else:
+                                    await conn.execute("UPDATE notify_fetch_batches SET state='sealed' WHERE id=?", (batch[0],))
+                            if not joined:
+                                await conn.execute(
+                                    "INSERT INTO notify_fetch_batches(kind,grp,opened_at,due_at,root_subject,state) VALUES ('failed','',?,?,?,'open')",
+                                    (now, now + window, subject),
+                                )
+                                await conn.execute(
+                                    'INSERT OR REPLACE INTO notify_fetch_state(subject,grp,alerted,fail_batch) VALUES (?,?,1,NULL)',
+                                    (subject, resolved_grp),
+                                )
+                                await self.enqueue(cfg, 'fetch.failed', subject, now)
+                    elif recovered:
+                        st_row = await _one(conn, 'SELECT grp, alerted, fail_batch FROM notify_fetch_state WHERE subject=?', (subject,))
+                        if st_row is not None:
+                            grp, was_alerted, fail_batch = st_row[0], bool(st_row[1]), st_row[2]
+                        else:
+                            grp, was_alerted, fail_batch = resolved_grp, True, None
+                        await conn.execute('DELETE FROM notify_fetch_state WHERE subject=?', (subject,))
+                        await conn.execute(
+                            "UPDATE notify_fetch_batches SET state='sealed' "
+                            "WHERE kind='failed' AND state='open' AND root_subject=? "
+                            "AND NOT EXISTS (SELECT 1 FROM notify_fetch_items WHERE batch_id=notify_fetch_batches.id)",
+                            (subject,),
+                        )
+                        if not was_alerted:
+                            if fail_batch is not None:
+                                await conn.execute('DELETE FROM notify_fetch_items WHERE batch_id=? AND subject=?', (fail_batch, subject))
+                        elif p['enabled'] and p['notify_recovery']:
+                            window = p['digest_window']
+                            if window == 0:
+                                await self.enqueue(cfg, 'fetch.recovered', subject, now)
+                            else:
+                                await conn.execute(
+                                    "UPDATE notify_fetch_batches SET state='sealed' WHERE kind='recovered' AND state='open' AND due_at<=?",
+                                    (now,),
+                                )
+                                grp_batch = await _one(
+                                    conn,
+                                    "SELECT id, opened_at, due_at, root_subject FROM notify_fetch_batches "
+                                    "WHERE kind='recovered' AND state='open' AND grp=? ORDER BY id DESC LIMIT 1",
+                                    (grp,),
+                                )
+                                remaining_in_group = (await _one(
+                                    conn,
+                                    """SELECT count(*) FROM notify_seen s
+                                       JOIN notify_fetch_state st ON st.subject=s.subject
+                                       WHERE s.kind='fetch' AND s.latched=1 AND s.subject!=?
+                                         AND st.grp=? AND (st.alerted=1 OR st.fail_batch IS NOT NULL)""",
+                                    (subject, grp),
+                                ))[0]
+                                if grp_batch is not None or remaining_in_group > 0:
+                                    if grp_batch is None:
+                                        due_at = now if remaining_in_group == 0 else now + window
+                                        batch_state = 'sealed' if remaining_in_group == 0 else 'open'
+                                        cursor = await conn.execute(
+                                            "INSERT INTO notify_fetch_batches(kind,grp,opened_at,due_at,root_subject,state) VALUES ('recovered',?,?,?,?,?)",
+                                            (grp, now, due_at, subject, batch_state),
+                                        )
+                                        bid = cursor.lastrowid
+                                        await conn.execute(
+                                            'INSERT OR REPLACE INTO notify_fetch_items(batch_id,subject,grp,at) VALUES (?,?,?,?)',
+                                            (bid, subject, grp, now),
+                                        )
+                                        await self.enqueue(cfg, 'fetch.recovered.digest', str(bid), now, due=due_at)
+                                    else:
+                                        bid, opened_at = grp_batch[0], grp_batch[1]
+                                        await conn.execute(
+                                            'INSERT OR REPLACE INTO notify_fetch_items(batch_id,subject,grp,at) VALUES (?,?,?,?)',
+                                            (bid, subject, grp, now),
+                                        )
+                                        if remaining_in_group == 0:
+                                            new_due = now
+                                            await conn.execute("UPDATE notify_fetch_batches SET due_at=?, state='sealed' WHERE id=?", (new_due, bid))
+                                        else:
+                                            new_due = min(now + window, opened_at + window * 3)
+                                            await conn.execute('UPDATE notify_fetch_batches SET due_at=? WHERE id=?', (new_due, bid))
+                                        cursor = await conn.execute(
+                                            "UPDATE notify_jobs SET due=? WHERE event='fetch.recovered.digest' AND subject=? AND status='pending'",
+                                            (new_due, str(bid)),
+                                        )
+                                        if cursor.rowcount == 0:
+                                            await self.enqueue(cfg, 'fetch.recovered.digest', str(bid), now, due=new_due)
+                                else:
+                                    global_batch = await _one(
+                                        conn,
+                                        "SELECT id, opened_at, due_at, root_subject FROM notify_fetch_batches "
+                                        "WHERE kind='recovered' AND state='open' AND grp='' AND due_at>? ORDER BY id DESC LIMIT 1",
+                                        (now,),
+                                    )
+                                    coalesced = False
+                                    if global_batch is not None:
+                                        global_has_items = bool(await _one(conn, 'SELECT 1 FROM notify_fetch_items WHERE batch_id=? LIMIT 1', (global_batch[0],)))
+                                        if global_has_items or subject != global_batch[3]:
+                                            total_remaining = (await _one(
+                                                conn,
+                                                """SELECT count(*) FROM notify_seen s
+                                                   JOIN notify_fetch_state st ON st.subject=s.subject
+                                                   WHERE s.kind='fetch' AND s.latched=1 AND s.subject!=?
+                                                     AND (st.alerted=1 OR st.fail_batch IS NOT NULL)""",
+                                                (subject,),
+                                            ))[0]
+                                            bid, opened_at = global_batch[0], global_batch[1]
+                                            await conn.execute(
+                                                'INSERT OR REPLACE INTO notify_fetch_items(batch_id,subject,grp,at) VALUES (?,?,?,?)',
+                                                (bid, subject, grp, now),
+                                            )
+                                            if total_remaining == 0:
+                                                new_due = now
+                                                await conn.execute("UPDATE notify_fetch_batches SET due_at=?, state='sealed' WHERE id=?", (new_due, bid))
+                                            else:
+                                                new_due = min(now + window, opened_at + window * 3)
+                                                await conn.execute('UPDATE notify_fetch_batches SET due_at=? WHERE id=?', (new_due, bid))
+                                            cursor = await conn.execute(
+                                                "UPDATE notify_jobs SET due=? WHERE event='fetch.recovered.digest' AND subject=? AND status='pending'",
+                                                (new_due, str(bid)),
+                                            )
+                                            if cursor.rowcount == 0:
+                                                await self.enqueue(cfg, 'fetch.recovered.digest', str(bid), now, due=new_due)
+                                            coalesced = True
+                                        else:
+                                            await conn.execute("UPDATE notify_fetch_batches SET state='sealed' WHERE id=?", (global_batch[0],))
+                                    if not coalesced:
+                                        await conn.execute(
+                                            "INSERT INTO notify_fetch_batches(kind,grp,opened_at,due_at,root_subject,state) VALUES ('recovered','',?,?,?,'open')",
+                                            (now, now + window, subject),
+                                        )
+                                        await self.enqueue(cfg, 'fetch.recovered', subject, now)
+                    await conn.commit()
                     if kind == 'fetch' and self._latched_fetch is not None:
                         # Only after commit, so a rollback never leaves the cache ahead of the table.
                         (self._latched_fetch.add if reached else self._latched_fetch.discard)(subject)
                 except BaseException:
-                    await self.store.db.rollback()
+                    await conn.rollback()
                     raise
 
-    async def enqueue(self, cfg, event, subject, now, only=None):
+    async def enqueue(self, cfg, event, subject, now, only=None, due=None):
+        due_at = now if due is None else due
         for kind, channel in cfg['channels'].items():
             if channel['enabled'] and (only is None or only == kind):
-                await self.store.db.execute('INSERT INTO notify_jobs(channel,event,subject,status,due,created) VALUES (?,?,?,?,?,?)', (kind, event, subject, 'pending', now, now))
+                await self.store.db.execute('INSERT INTO notify_jobs(channel,event,subject,status,due,created) VALUES (?,?,?,?,?,?)', (kind, event, subject, 'pending', due_at, now))
         # Explicit lossy backpressure: retain newest 200 jobs, including pending jobs.
         await self.store.db.execute('DELETE FROM notify_jobs WHERE id NOT IN (SELECT id FROM notify_jobs ORDER BY id DESC LIMIT 200)')
+
+    async def cleanup_fetch_digests(self, now):
+        cutoff = now - 7 * 86400
+        async with self.store.transaction() as conn:
+            await conn.execute("DELETE FROM notify_fetch_batches WHERE state='sealed' AND due_at<=?", (cutoff,))
+            await conn.execute('DELETE FROM notify_fetch_items WHERE batch_id NOT IN (SELECT id FROM notify_fetch_batches)')
 
     async def queue_token_reminders(self, now=None):
         now = time.time() if now is None else now
@@ -297,8 +529,21 @@ class Notifications:
         reminder = job['event'] == 'token.expiring'
         if reminder and job['channel'] == 'bark':
             job['expiring_token'] = await self.expiring_token(job['subject'])
+        digest = job['event'] in ('fetch.failed.digest', 'fetch.recovered.digest')
+        digest_empty = False
+        if digest and channel and channel['enabled'] and cfg['policy']['enabled']:
+            try:
+                batch_id = int(job['subject'])
+            except (TypeError, ValueError):
+                digest_empty = True
+            else:
+                async with self.store.transaction() as conn:
+                    await conn.execute("UPDATE notify_fetch_batches SET state='sealed' WHERE id=?", (batch_id,))
+                    row = await _one(conn, 'SELECT count(*) FROM notify_fetch_items WHERE batch_id=?', (batch_id,))
+                    digest_empty = (row[0] if row else 0) == 0
         if (channel and channel['enabled'] and (cfg['policy']['enabled'] or job['event'] == 'test')
-                and (not reminder or job.get('expiring_token'))):
+                and (not reminder or job.get('expiring_token'))
+                and not digest_empty):
             try:
                 if self.offline:
                     status = 'simulated'
@@ -317,6 +562,20 @@ class Notifications:
                     # Re-enabling notifications or changing the reminder window
                     # should allow a still-due reminder which was never sent.
                     await db.execute('UPDATE token_meta SET reminded_for=NULL WHERE id=? AND reminded_for=?', grant)
+            if job['event'] == 'fetch.failed.digest' and status in ('sent', 'simulated'):
+                try:
+                    batch_id = int(job['subject'])
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    await db.execute(
+                        """UPDATE notify_fetch_state
+                           SET alerted=1, fail_batch=NULL
+                           WHERE fail_batch=? AND subject IN (
+                               SELECT subject FROM notify_fetch_items WHERE batch_id=?
+                           )""",
+                        (batch_id, batch_id),
+                    )
         context = {'channel': job['channel'], 'attempt': attempts, 'status': status, 'stage': 'send',
                    'duration_ms': round((time.monotonic() - started) * 1000)}
         if channel and channel.get('url'):
@@ -339,8 +598,10 @@ class Notifications:
         }[status]
         if reminder and status == 'cancelled':
             message = '令牌到期提醒条件已变化，取消本次投递。'
+        elif digest_empty and status == 'cancelled':
+            message = '汇总窗口内无可通知项，取消本次投递。'
         await self._diagnostic('notification', level, code, message, detail=detail, context=context,
-                                 feed_id=job['subject'] if job['event'].startswith('fetch.') else None,
+                                 feed_id=job['subject'] if job['event'] in ('fetch.failed', 'fetch.recovered') else None,
                                  target_id=job['subject'] if job['event'].startswith('user.') else None)
         return True
 
@@ -353,8 +614,10 @@ class Notifications:
                     await self.queue_token_reminders()
                     next_token_scan = time.monotonic() + 60
                 if time.time() >= next_cleanup:
-                    await delivery_guard.cleanup(self.store, time.time())
-                    next_cleanup = time.time() + 3600
+                    now = time.time()
+                    await delivery_guard.cleanup(self.store, now)
+                    await self.cleanup_fetch_digests(now)
+                    next_cleanup = now + 3600
                 if not await self.drain_once():
                     await asyncio.sleep(1)
             except asyncio.CancelledError:
@@ -411,6 +674,96 @@ class Notifications:
                 if chats:
                     body += T('\n推送到：', '\nDelivers to: ') + T('、', ', ').join(chats)
                 body += link(f'logs?feed={subject}')
+            elif event in ('fetch.failed.digest', 'fetch.recovered.digest'):
+                from collections import Counter
+                from .diagnostics import text
+                batch_id = int(subject)
+                batches = await self.store.rows(
+                    'SELECT grp, opened_at, due_at, root_subject FROM notify_fetch_batches WHERE id=?',
+                    (batch_id,),
+                )
+                if not batches:
+                    raise ValueError('Fetch digest batch missing')
+                batch = batches[0]
+                items = await self.store.rows(
+                    'SELECT subject, grp FROM notify_fetch_items WHERE batch_id=? ORDER BY at, subject',
+                    (batch_id,),
+                )
+                subjects = [row['subject'] for row in items]
+                still_failing = []
+                if event == 'fetch.recovered.digest' and batch['grp'] and not batch['grp'].startswith('feed:'):
+                    failing_rows = await self.store.rows(
+                        """SELECT s.subject FROM notify_seen s
+                           JOIN notify_fetch_state st ON st.subject=s.subject
+                           WHERE s.kind='fetch' AND s.latched=1 AND st.grp=?
+                             AND (st.alerted=1 OR st.fail_batch IS NOT NULL)
+                           ORDER BY s.subject""",
+                        (batch['grp'],),
+                    )
+                    still_failing = [row['subject'] for row in failing_rows]
+                lookup_ids = []
+                for sid in subjects + still_failing:
+                    try:
+                        lookup_ids.append(int(sid))
+                    except (TypeError, ValueError):
+                        pass
+                feed_titles = {}
+                if lookup_ids:
+                    for feed in await db.Feed.filter(id__in=list(set(lookup_ids))):
+                        if feed.title:
+                            feed_titles[str(feed.id)] = text(feed.title, 80)
+
+                def _label(sid):
+                    return feed_titles.get(str(sid)) or f'#{sid}'
+
+                def _list_preview(ids):
+                    names = T('、', ', ').join(_label(sid) for sid in ids[:5])
+                    if len(ids) > 5:
+                        return names + T(f' 等 {len(ids)} 个', f' and {len(ids) - 5} more')
+                    return names
+
+                n = len(subjects)
+                sep = T('、', ', ')
+                group_counts = Counter(row['grp'] for row in items if row['grp'] and not row['grp'].startswith('feed:'))
+                if event == 'fetch.failed.digest':
+                    mins = max(1, round((batch['due_at'] - batch['opened_at']) / 60))
+                    title = T(f'订阅源批量抓取失败 · 新增 {n} 个', f'Multiple feeds failing · {n} more')
+                    body = T(
+                        f'近 {mins} 分钟内另有 {n} 个订阅源连续抓取失败（含首次告警共 {n + 1} 个）。',
+                        f'{n} more feeds failed consecutively in the last {mins} min ({n + 1} total including the first alert).',
+                    )
+                    if group_counts:
+                        dist = sep.join(f'{g} ({c})' for g, c in group_counts.most_common(5))
+                        body += T('\n来源分布：', '\nSources: ') + dist
+                    if subjects:
+                        body += T('\n涉及：', '\nFeeds: ') + _list_preview(subjects)
+                    body += link('logs')
+                elif batch['grp'] and not batch['grp'].startswith('feed:'):
+                    grp = batch['grp']
+                    if not still_failing:
+                        title = T(f'订阅源已全部恢复 · {n} 个', f'Feeds recovered · {n}')
+                        body = T(f'来源 {grp} 的 {n} 个订阅源已全部恢复正常。', f'All {n} feeds from {grp} are fetching normally again.')
+                        if subjects:
+                            body += '\n' + _list_preview(subjects)
+                    else:
+                        title = T(f'订阅源部分恢复 · {n} 个', f'Feeds partially recovered · {n}')
+                        body = T(
+                            f'来源 {grp} 已有 {n} 个订阅源恢复正常，仍有 {len(still_failing)} 个处于故障状态。',
+                            f'{n} feeds from {grp} recovered; {len(still_failing)} are still failing.',
+                        )
+                        if subjects:
+                            body += T('\n已恢复：', '\nRecovered: ') + _list_preview(subjects)
+                        body += T('\n仍故障：', '\nStill failing: ') + _list_preview(still_failing)
+                    body += link('logs')
+                else:
+                    title = T(f'订阅源批量恢复 · {n} 个', f'Multiple feeds recovered · {n}')
+                    body = T(f'另有 {n} 个订阅源已恢复正常抓取。', f'{n} more feeds are fetching normally again.')
+                    if group_counts:
+                        dist = sep.join(f'{g} ({c})' for g, c in group_counts.most_common(5))
+                        body += T('\n来源分布：', '\nSources: ') + dist
+                    if subjects:
+                        body += T('\n涉及：', '\nFeeds: ') + _list_preview(subjects)
+                    body += link('logs')
             elif event == 'delivery.guarded':
                 from .diagnostics import text
                 *numbers, reason = subject.split(':')

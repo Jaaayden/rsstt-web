@@ -311,3 +311,216 @@ async def test_guard_requires_bark_and_filters_old_items(context):
     mixed = old[:10] + fresh + old[10:] + other
     assert await e.protect(1, mixed, now) == (fresh + other, old)
     assert [job['channel'] for job in await e.history()] == ['bark']
+
+
+async def _configure_dual(store, offline=True, **policy_overrides):
+    engine = await Notifications(store, offline=offline).open()
+    policy = {'enabled': True, 'threshold': 3, 'cooldown': 1, 'digest_window': 900, **policy_overrides}
+    await engine.configure({
+        'policy': policy,
+        'channels': {
+            'bot': {'enabled': True},
+            'bark': {'enabled': True, 'url': 'https://example.invalid/bark-secret'},
+        },
+    })
+    return engine
+
+
+async def test_source_group_extraction_and_redaction():
+    from src.management.notifications import source_group
+    assert source_group('https://rss.xxu.do/weibo/user/12345?code=secret999', 1) == 'rss.xxu.do/weibo'
+    assert source_group('https://RSS.XXU.DO/Twitter/user/abc#frag', 2) == 'rss.xxu.do/twitter'
+    assert source_group('https://feed.xxu.do/feeds/42?token=abc', 3) == 'feed.xxu.do/feeds'
+    assert source_group('https://github.com/user.atom', 4) == 'github.com'
+    assert source_group('https://example.com/0123456789abcdef0123/rss.xml', 5) == 'example.com'
+    assert source_group('https://user:pass@example.com/a/b?k=v', 6) == 'example.com/a'
+    assert source_group('', 7) == 'feed:7'
+    assert source_group('not-a-url', 8) == 'feed:8'
+
+
+async def test_burst_failures_first_immediate_then_single_digest(context):
+    from src import db
+    feeds = [
+        await db.Feed.create(link=f'https://rss.xxu.do/weibo/user/{i}?code=secret{i}', title=f'Weibo {i}')
+        for i in range(1, 6)
+    ]
+    e = await _configure_dual(context.store, offline=True)
+    for feed in feeds:
+        await e.event('fetch', str(feed.id), 3)
+    jobs = list(reversed(await e.history()))
+    assert len(jobs) == 4
+    assert [(j['channel'], j['event'], j['subject']) for j in jobs[:2]] == [
+        ('bot', 'fetch.failed', str(feeds[0].id)),
+        ('bark', 'fetch.failed', str(feeds[0].id)),
+    ]
+    assert [(j['channel'], j['event']) for j in jobs[2:]] == [
+        ('bot', 'fetch.failed.digest'),
+        ('bark', 'fetch.failed.digest'),
+    ]
+    batch_id = jobs[2]['subject']
+    assert jobs[3]['subject'] == batch_id
+    assert jobs[2]['due'] >= jobs[2]['created'] + 899
+
+    # Restart preserves the pending digest batch and drains both channels cleanly.
+    restarted = await Notifications(context.store, offline=True).open()
+    await context.store.execute('UPDATE notify_jobs SET due=0')
+    title, body = await restarted.compose(jobs[2])
+    assert '4' in title and '5' in body
+    assert 'rss.xxu.do/weibo' in body
+    assert 'secret' not in title and 'secret' not in body
+    for _ in range(4):
+        assert await restarted.drain_once()
+    for j in await restarted.history():
+        assert j['status'] == 'simulated'
+    states = await context.store.rows('SELECT subject, alerted, fail_batch FROM notify_fetch_state ORDER BY subject')
+    assert all(row['alerted'] == 1 and row['fail_batch'] is None for row in states)
+    diag = await context.store.diagnostics.history({'category': 'notification'})
+    digest_diags = [d for d in diag['items'] if d['feed_id'] is not None]
+    assert all(d['feed_id'] == str(feeds[0].id) for d in digest_diags)
+
+
+async def test_transient_failure_in_pending_digest_is_cancelled_on_recovery(context):
+    from src import db
+    feeds = [
+        await db.Feed.create(link=f'https://rss.xxu.do/weibo/user/{10 + i}?code=sec{i}', title=f'WB {i}')
+        for i in range(3)
+    ]
+    e = await _configure_dual(context.store, offline=True)
+    for feed in feeds:
+        await e.event('fetch', str(feed.id), 3)
+    # B and C recover before the failure digest is due.
+    await e.event('fetch', str(feeds[1].id), 0)
+    await e.event('fetch', str(feeds[2].id), 0)
+    events = [j['event'] for j in await e.history()]
+    assert 'fetch.recovered' not in events
+    assert 'fetch.recovered.digest' not in events
+    await context.store.execute('UPDATE notify_jobs SET due=0')
+    while await e.drain_once():
+        pass
+    digest_jobs = [j for j in await e.history() if j['event'] == 'fetch.failed.digest']
+    assert len(digest_jobs) == 2
+    assert all(j['status'] == 'cancelled' for j in digest_jobs)
+
+
+async def test_same_group_recovery_waits_until_all_recovered_and_ignores_other_groups(context):
+    from src import db
+    weibo = [
+        await db.Feed.create(link=f'https://rss.xxu.do/weibo/user/{20 + i}?code=s{i}', title=f'微博 {i}')
+        for i in range(5)
+    ]
+    other = await db.Feed.create(link='https://www.mac52ipod.cn/feed/', title='苹果fans博客')
+    e = await _configure_dual(context.store, offline=True)
+    for feed in [*weibo, other]:
+        await e.event('fetch', str(feed.id), 3)
+    await context.store.execute('UPDATE notify_jobs SET due=0')
+    while await e.drain_once():
+        pass
+
+    # Recover first 4 weibo feeds: digest stays deferred and extends up to opened_at + 3 * window.
+    for feed in weibo[:4]:
+        await e.event('fetch', str(feed.id), 0)
+    rec_jobs = [j for j in await e.history() if j['event'] == 'fetch.recovered.digest']
+    assert len(rec_jobs) == 2
+    assert all(j['status'] == 'pending' and j['due'] > j['created'] for j in rec_jobs)
+    assert not [j for j in await e.history() if j['event'] == 'fetch.recovered']
+
+    # Recover the 5th weibo feed: even though `other` is still failing, the group finishes immediately.
+    before_last = await context.store.rows("SELECT opened_at, due_at FROM notify_fetch_batches WHERE kind='recovered' AND grp='rss.xxu.do/weibo'")
+    assert before_last and before_last[0]['due_at'] <= before_last[0]['opened_at'] + 900 * 3
+    await e.event('fetch', str(weibo[4].id), 0)
+    rec_jobs = [j for j in await e.history() if j['event'] == 'fetch.recovered.digest']
+    assert len(rec_jobs) == 2
+    assert all(j['due'] <= j['created'] + 5 for j in rec_jobs)
+    title, body = await e.compose(rec_jobs[0])
+    assert '全部恢复' in title and '5' in title
+    assert 'rss.xxu.do/weibo' in body and '苹果fans博客' not in body
+    assert await e.drain_once() and await e.drain_once()
+    assert all(j['status'] == 'simulated' for j in await e.history() if j['event'] == 'fetch.recovered.digest')
+
+
+async def test_same_group_partial_recovery_timeout_digest(context):
+    from src import db
+    weibo = [
+        await db.Feed.create(link=f'https://rss.xxu.do/weibo/user/{30 + i}', title=f'WB-{i}')
+        for i in range(4)
+    ]
+    e = await _configure_dual(context.store, offline=True)
+    for feed in weibo:
+        await e.event('fetch', str(feed.id), 3)
+    await context.store.execute('UPDATE notify_jobs SET due=0')
+    while await e.drain_once():
+        pass
+    await e.event('fetch', str(weibo[0].id), 0)
+    await e.event('fetch', str(weibo[1].id), 0)
+    rec_jobs = [j for j in await e.history() if j['event'] == 'fetch.recovered.digest']
+    assert len(rec_jobs) == 2 and all(j['due'] > j['created'] for j in rec_jobs)
+    title, body = await e.compose(rec_jobs[0])
+    assert '部分恢复' in title and '2' in title
+    assert '已恢复：' in body and 'WB-0' in body and 'WB-1' in body
+    assert '仍故障：' in body and 'WB-2' in body and 'WB-3' in body
+
+
+async def test_cross_group_recovery_burst_coalesces(context):
+    from src import db
+    feeds = [
+        await db.Feed.create(link=f'https://site-{i}.example.org/rss.xml', title=f'Site {i}')
+        for i in range(3)
+    ]
+    e = await _configure_dual(context.store, offline=True)
+    for feed in feeds:
+        await e.event('fetch', str(feed.id), 3)
+    await context.store.execute('UPDATE notify_jobs SET due=0')
+    while await e.drain_once():
+        pass
+    # First recovery sends immediately; next two coalesce into one digest triggered early when all recover.
+    await e.event('fetch', str(feeds[0].id), 0)
+    await e.event('fetch', str(feeds[1].id), 0)
+    await e.event('fetch', str(feeds[2].id), 0)
+    history = list(reversed(await e.history()))
+    rec_single = [j for j in history if j['event'] == 'fetch.recovered']
+    rec_digest = [j for j in history if j['event'] == 'fetch.recovered.digest']
+    assert len(rec_single) == 2 and all(j['subject'] == str(feeds[0].id) for j in rec_single)
+    assert len(rec_digest) == 2
+    assert all(j['due'] <= j['created'] + 5 for j in rec_digest)
+    title, body = await e.compose(rec_digest[0])
+    assert '2' in title and 'Site 1' in body and 'Site 2' in body
+
+
+async def test_notify_recovery_toggle_and_digest_window_off(logged):
+    from src import db
+    c = logged.client
+    headers = {'Origin': ORIGIN}
+    for bad in ({'digest_window': 30}, {'digest_window': 86401}, {'digest_window': True}, {'notify_recovery': 'yes'}):
+        assert (await c.patch('/api/notifications', headers=headers, json={'policy': bad})).status == 400
+    resp = await c.patch('/api/notifications', headers=headers, json={
+        'policy': {'enabled': True, 'notify_recovery': False, 'digest_window': 0},
+        'channels': {'bot': {'enabled': True}},
+    })
+    assert resp.status == 200
+    body = await resp.json()
+    assert body['policy']['notify_recovery'] is False and body['policy']['digest_window'] == 0
+
+    from src.management.server import NOTIFICATIONS_KEY
+    e = c.server.app[NOTIFICATIONS_KEY]
+    feeds = [
+        await db.Feed.create(link=f'https://rss.xxu.do/weibo/user/{40 + i}', title=f'T-{i}')
+        for i in range(2)
+    ]
+    for feed in feeds:
+        await e.event('fetch', str(feed.id), 3)
+    # digest_window=0 emits per-feed failure alerts.
+    assert [j['event'] for j in await e.history()] == ['fetch.failed', 'fetch.failed']
+    for feed in feeds:
+        await e.event('fetch', str(feed.id), 0)
+    # notify_recovery=False emits no recovery jobs but clears latched state.
+    assert [j['event'] for j in await e.history()] == ['fetch.failed', 'fetch.failed']
+    seen = await logged.store.rows("SELECT subject, latched FROM notify_seen WHERE kind='fetch'")
+    assert all(row['latched'] == 0 for row in seen)
+
+    # Turning recovery back on with digest_window=0 emits per-feed recovery alerts.
+    await c.patch('/api/notifications', headers=headers, json={'policy': {'notify_recovery': True}})
+    await logged.store.execute('UPDATE notify_seen SET last_at=0')
+    for feed in feeds:
+        await e.event('fetch', str(feed.id), 3)
+        await e.event('fetch', str(feed.id), 0)
+    assert [j['event'] for j in await e.history()].count('fetch.recovered') == 2

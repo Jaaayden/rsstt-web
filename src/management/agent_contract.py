@@ -332,9 +332,10 @@ def extended_bodies(body_schemas, options):
         {**obj({'action': {'const': 'release'}}, ('action',)), 'additionalProperties': False},
         {**obj({'mode': {'enum': ['inherit', 'off', 'custom']}, **guard}, ('mode',)), 'additionalProperties': False},
     ]}
-    policy = {**guard, 'guard_enabled': BOOLEAN, 'enabled': BOOLEAN, 'new_users': BOOLEAN,
+    policy = {**guard, 'guard_enabled': BOOLEAN, 'enabled': BOOLEAN, 'new_users': BOOLEAN, 'notify_recovery': BOOLEAN,
               'threshold': {'type': 'integer', 'minimum': 1, 'maximum': 100},
-              'cooldown': {'type': 'integer', 'minimum': 1, 'maximum': 604800}}
+              'cooldown': {'type': 'integer', 'minimum': 1, 'maximum': 604800},
+              'digest_window': {'oneOf': [{'const': 0}, {'type': 'integer', 'minimum': 60, 'maximum': 86400}]}}
     secret = {'type': 'string', 'writeOnly': True, 'maxLength': 2048}
     webhook = {'url': secret,
                'headers': {'type': 'object', 'writeOnly': True, 'maxProperties': 10,

@@ -456,7 +456,8 @@ def apply_rows(connection, package, options):
     if 'guard_feed' not in package['manifest'].get('extensions', []) and connection.execute(
             "SELECT 1 FROM console.sqlite_master WHERE type='table' AND name='guard_feed'").fetchone():
         connection.execute('DELETE FROM console.guard_feed')
-    for cache in ('article_deliveries', 'article_cache', 'guard_samples', 'guard_runs', 'guard_posts', 'guard_review'):
+    for cache in ('article_deliveries', 'article_cache', 'guard_samples', 'guard_runs', 'guard_posts', 'guard_review',
+                  'notify_fetch_state', 'notify_fetch_batches', 'notify_fetch_items'):
         if connection.execute('SELECT 1 FROM console.sqlite_master WHERE type=\'table\' AND name=?', (cache,)).fetchone():
             connection.execute(f'DELETE FROM console.{ident(cache)}')
     connection.execute("DELETE FROM console.meta WHERE key='articles_started_at'")

@@ -347,7 +347,9 @@ function Notifications() {
         "delivery.digest": L("推送保护汇总", "Guard digest"),
         "delivery.guarded": L("推送保护", "Delivery guard"),
         "fetch.failed": L("抓取连续失败", "Feed failing"),
+        "fetch.failed.digest": L("抓取失败汇总", "Feed failures digest"),
         "fetch.recovered": L("抓取恢复", "Feed recovered"),
+        "fetch.recovered.digest": L("抓取恢复汇总", "Feed recovery digest"),
         "user.first_seen": L("新会话", "New chat"),
         test: L("测试", "Test"),
     };
@@ -383,10 +385,20 @@ function Notifications() {
                 disabled=${!!busy || !p.enabled}
                 onChange=${(v) => patch({ policy: { new_users: v } }, "policy")}
             />
+            <${Switch}
+                label=${L("订阅源恢复正常时通知", "Notify when feeds recover")}
+                description=${L(
+                    "关闭后仅接收抓取失败告警。开启且启用汇总时，同一来源的多个源会在全部恢复或超时后合并通知。",
+                    "Turn off to receive failure alerts only. When grouping is enabled, feeds from the same source are summarized once recovered or on timeout.",
+                )}
+                checked=${p.notify_recovery}
+                disabled=${!!busy || !p.enabled}
+                onChange=${(v) => patch({ policy: { notify_recovery: v } }, "policy")}
+            />
             <div class="form-grid" style="margin-top:12px">
                 <${Field}
                     label=${L("订阅源连续失败多少次时通知", "Notify after this many consecutive failures")}
-                    hint=${L("恢复正常后也会通知一次。", "You'll also be told when it recovers.")}
+                    hint=${L("首次失败会立即提醒。", "The first failure alerts immediately.")}
                 >
                     <${Select}
                         value=${p.threshold}
@@ -409,6 +421,26 @@ function Notifications() {
                             [21600, L("6 小时", "6 hours")],
                             [86400, L("1 天", "1 day")],
                             [604800, L("7 天", "7 days")],
+                        ]}
+                    />
+                <//>
+                <${Field}
+                    label=${L("批量故障与恢复汇总窗口", "Burst digest window")}
+                    hint=${L(
+                        "窗口内更多失败合发 1 条；同来源恢复会等全部恢复或超时后合并。",
+                        "More failures within this window merge into one digest; same-source recoveries wait until all recover or timeout.",
+                    )}
+                >
+                    <${Select}
+                        value=${p.digest_window}
+                        disabled=${!p.enabled}
+                        onChange=${(v) => patch({ policy: { digest_window: Number(v) } }, "policy")}
+                        options=${[
+                            [0, L("关闭（逐条通知）", "Off (one per feed)")],
+                            [300, L("5 分钟", "5 min")],
+                            [900, L("15 分钟", "15 min")],
+                            [1800, L("30 分钟", "30 min")],
+                            [3600, L("1 小时", "1 hour")],
                         ]}
                     />
                 <//>

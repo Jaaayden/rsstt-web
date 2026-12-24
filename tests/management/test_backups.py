@@ -204,6 +204,12 @@ async def test_extensions_hourly_and_queue_exclusion(files):
         c.execute('CREATE TABLE IF NOT EXISTS notify_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT, event TEXT, subject TEXT, status TEXT, attempts INTEGER DEFAULT 0, due REAL, created REAL)')
         c.execute('DELETE FROM notify_jobs')
         c.execute("INSERT INTO notify_jobs (id,event) VALUES (1, 'must not replay')")
+        c.execute('CREATE TABLE IF NOT EXISTS notify_fetch_state (subject TEXT PRIMARY KEY, grp TEXT NOT NULL, alerted INTEGER NOT NULL DEFAULT 0, fail_batch INTEGER)')
+        c.execute("INSERT OR REPLACE INTO notify_fetch_state VALUES ('1', 'rss.xxu.do/weibo', 1, NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS notify_fetch_batches (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, grp TEXT NOT NULL DEFAULT '', opened_at REAL NOT NULL, due_at REAL NOT NULL, root_subject TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open')")
+        c.execute("INSERT INTO notify_fetch_batches (id, kind, grp, opened_at, due_at, root_subject, state) VALUES (1, 'failed', '', 0, 900, '1', 'open')")
+        c.execute("CREATE TABLE IF NOT EXISTS notify_fetch_items (batch_id INTEGER NOT NULL, subject TEXT NOT NULL, grp TEXT NOT NULL DEFAULT '', at REAL NOT NULL, PRIMARY KEY(batch_id, subject))")
+        c.execute("INSERT OR REPLACE INTO notify_fetch_items VALUES (1, '2', 'rss.xxu.do/weibo', 1)")
     raw = backups.export(main, console)
     assert 'must not replay' not in raw.decode()
     with sql(console) as c:
@@ -211,6 +217,9 @@ async def test_extensions_hourly_and_queue_exclusion(files):
     backups.restore(main, console, raw)
     assert rows(console, 'SELECT fetched FROM metrics_hourly') == [(7,)]
     assert rows(console, 'SELECT * FROM notify_jobs') == []
+    assert rows(console, 'SELECT * FROM notify_fetch_state') == []
+    assert rows(console, 'SELECT * FROM notify_fetch_batches') == []
+    assert rows(console, 'SELECT * FROM notify_fetch_items') == []
 
 
 async def test_runtime_adapter_rollback_and_crash_recovery(files, monkeypatch):
