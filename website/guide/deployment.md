@@ -2,7 +2,7 @@
 
 ## 交给 AI 部署
 
-如果你用 Claude Code、Codex、ChatGPT 等可以操作服务器的 AI，把下面这个链接发给它，并说“按这个部署 RSStT Web”：
+如果你用 Antigravity、Codex、ChatGPT 等可以操作服务器的 AI，把下面这个链接发给它，并说“按这个部署 RSStT Web”：
 
 ```text
 https://jaaayden.github.io/rsstt-web/deploy.md

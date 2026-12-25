@@ -67,7 +67,7 @@ docker compose up -d
 
 ## 交给 AI 部署
 
-把下面这个链接发给 Claude、ChatGPT 等能操作服务器的 AI，说一句“按这个部署 RSStT Web”。它会询问需要的信息，然后完成安装、迁移、HTTPS 和验证，并告诉你如何回退。
+把下面这个链接发给 Antigravity、Codex 等能操作服务器的 AI，说一句“按这个部署 RSStT Web”。它会询问需要的信息，然后完成安装、迁移、HTTPS 和验证，并告诉你如何回退。
 
 <div class="ai-box"><code>https://jaaayden.github.io/rsstt-web/deploy.md</code></div>
 

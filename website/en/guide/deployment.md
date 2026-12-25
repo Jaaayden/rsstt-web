@@ -2,7 +2,7 @@
 
 ## Deploy with an AI agent
 
-Send this link to Claude Code, Codex or another agent that can run commands on your server, and ask it to deploy RSStT Web:
+Send this link to Antigravity, Codex or another agent that can run commands on your server, and ask it to deploy RSStT Web:
 
 ```text
 https://jaaayden.github.io/rsstt-web/deploy.md
